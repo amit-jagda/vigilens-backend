@@ -580,47 +580,50 @@ class AdvancedPeopleAnalyticsService:
         tenant_id: uuid.UUID,
         user_id: Optional[uuid.UUID] = None
     ) -> AdvancedPeopleAnalyticsSession:
-        session = await self.repo.get_session_by_id(session_id, tenant_id)
-        if not session:
+        original_session = await self.repo.get_session_by_id(session_id, tenant_id)
+        if not original_session:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Analytics session not found or unauthorized access."
             )
 
-        if not session.video_path or not os.path.exists(session.video_path):
+        if not original_session.video_path or not os.path.exists(original_session.video_path):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Original video file for this session is missing or no longer available on disk."
             )
 
-        # Clear existing detection logs, crossings, and events
-        await self.repo.clear_session_results(session.id)
+        # Create a new session instance for the rerun, preserving the original completed session intact
+        new_session = AdvancedPeopleAnalyticsSession(
+            tenant_id=tenant_id,
+            video_name=original_session.video_name,
+            video_path=original_session.video_path,
+            status="processing",
+            session_type=original_session.session_type,
+            camera_node_id=original_session.camera_node_id,
+            gallery_media_id=original_session.gallery_media_id,
+            recording_started_at=original_session.recording_started_at,
+            line_start=original_session.line_start,
+            line_end=original_session.line_end,
+            similarity_threshold=original_session.similarity_threshold,
+            confidence_threshold=original_session.confidence_threshold,
+            track_employees=original_session.track_employees,
+            register_new_visitors=original_session.register_new_visitors,
+            track_repeat_visitors=original_session.track_repeat_visitors,
+            line_crossing_analysis=original_session.line_crossing_analysis,
+            track_occupancy=original_session.track_occupancy,
+            track_objects=original_session.track_objects,
+            classes_to_track=original_session.classes_to_track,
+            generate_video=original_session.generate_video,
+            start_time_sec=original_session.start_time_sec,
+            end_time_sec=original_session.end_time_sec
+        )
 
-        # Reset session state
-        session.status = "processing"
-        session.unique_person_count = None
-        session.total_person_count = None
-        session.first_time_visitor_count = None
-        session.peak_occupancy = None
-        session.average_occupancy = None
-        session.entry_count = None
-        session.exit_count = None
-        session.employee_count = None
-        session.visitor_count = None
-        session.occupancy_timeline = None
-        session.completed_at = None
-
-        if session.output_video_path and os.path.exists(session.output_video_path):
-            try:
-                os.remove(session.output_video_path)
-            except Exception:
-                pass
-        session.output_video_path = None
-
+        self.db.add(new_session)
         await self.db.commit()
-        await self.db.refresh(session)
+        await self.db.refresh(new_session)
 
-        # Reset redis progress & cancellation flags
+        # Reset redis progress & cancellation flags for the new session
         try:
             from database.redis import get_redis_client, init_redis
             redis_client = get_redis_client()
@@ -628,32 +631,32 @@ class AdvancedPeopleAnalyticsService:
                 await init_redis()
                 redis_client = get_redis_client()
             if redis_client:
-                await redis_client.delete(f"advancedpeopleanalytics:cancelled:{session.id}")
-                await redis_client.setex(f"advancedpeopleanalytics:progress:{session.id}", 3600, "0")
+                await redis_client.delete(f"advancedpeopleanalytics:cancelled:{new_session.id}")
+                await redis_client.setex(f"advancedpeopleanalytics:progress:{new_session.id}", 3600, "0")
         except Exception:
             pass
 
-        # Re-dispatch Celery worker task with stored session parameters
+        # Dispatch Celery worker task with stored session parameters
         from application.advancedpeopleanalytics.tasks import process_advanced_people_analytics_task
         process_advanced_people_analytics_task.delay(
-            session_id_str=str(session.id),
-            filepath=session.video_path,
-            line_start=session.line_start,
-            line_end=session.line_end,
-            similarity_threshold=session.similarity_threshold,
-            confidence_threshold=session.confidence_threshold,
-            user_id_str=str(user_id) if user_id else (str(session.created_by_id) if session.created_by_id else None),
-            track_employees=session.track_employees,
-            register_new_visitors=session.register_new_visitors,
-            track_repeat_visitors=session.track_repeat_visitors,
-            line_crossing_analysis=session.line_crossing_analysis,
-            track_occupancy=session.track_occupancy,
-            track_objects=session.track_objects,
-            generate_video=session.generate_video
+            session_id_str=str(new_session.id),
+            filepath=new_session.video_path,
+            line_start=new_session.line_start,
+            line_end=new_session.line_end,
+            similarity_threshold=new_session.similarity_threshold,
+            confidence_threshold=new_session.confidence_threshold,
+            user_id_str=str(user_id) if user_id else None,
+            track_employees=new_session.track_employees,
+            register_new_visitors=new_session.register_new_visitors,
+            track_repeat_visitors=new_session.track_repeat_visitors,
+            line_crossing_analysis=new_session.line_crossing_analysis,
+            track_occupancy=new_session.track_occupancy,
+            track_objects=new_session.track_objects,
+            generate_video=new_session.generate_video
         )
 
-        session.completed_percentage = 0
-        return session
+        new_session.completed_percentage = 0
+        return new_session
 
     async def register_or_update_visitor(
         self,

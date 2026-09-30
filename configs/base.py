@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     FEATURE_LOCK_SHOTS: int = 6  # Allow up to 6 face sampling attempts per person
     REID_MEMORY_BANK_TTL_SEC: float = 45.0  # Time window to stitch lost tracks on occlusions
     REID_MEMORY_BANK_SIMILARITY_THRESHOLD: float = 0.75
+    REID_MIN_BBOX_HEIGHT: int = 100
+    REID_MID_SIMILARITY_THRESHOLD: float = 0.72
+    REID_MARGIN: float = 0.05
     # SQL Agent & LLM Configuration (Cloud / Local)
     LLM_PROVIDER: str = "gemini"  # options: gemini, groq, openai, ollama, openrouter
     LLM_MODEL: str = "gemini-flash-latest"  # gemini-flash-latest, gemini-2.5-flash-lite, llama-3.3-70b-versatile, gpt-4o-mini
