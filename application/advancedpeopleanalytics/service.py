@@ -22,7 +22,10 @@ from application.advancedpeopleanalytics.model import (
     CameraNodeLink,
     CameraZone,
     CameraZoneLink,
-    PersonTimelineEvent
+    PersonTimelineEvent,
+    AdvancedEmployeeDailyCheckin,
+    FloorPlan,
+    SpatialLine
 )
 from application.advancedpeopleanalytics.schema import (
     AdvancedVideoProcessItem,
@@ -47,14 +50,21 @@ from application.advancedpeopleanalytics.schema import (
     PlaceDwellItem,
     PersonDwellByPhotoResponse,
     DailyCheckinResponse,
+    DailyCheckinRecordResponse,
     HourlyDwellResponse,
     HourlyAreaDwellItem,
     ReviewQueueCandidate,
     ReconcileIdentityRequest,
     PhotoSearchAppearanceItem,
     PhotoSearchMatchItem,
-    PhotoSearchResponse
+    PhotoSearchResponse,
+    FloorPlanCreate,
+    FloorPlanResponse,
+    FloorPlanLayoutResponse,
+    SaveLayoutRequest,
+    SpatialLineResponse
 )
+
 
 def format_seconds(seconds: float) -> str:
     secs = int(round(seconds))
@@ -209,6 +219,75 @@ class AdvancedPeopleAnalyticsService:
         await self.db.commit()
         return True
 
+    # ==========================================
+    # FLOOR PLANS & SPATIAL LINES
+    # ==========================================
+
+    async def create_floor_plan(self, tenant_id: uuid.UUID, data: FloorPlanCreate) -> FloorPlanResponse:
+        floor_plan = await self.repo.create_floor_plan(
+            tenant_id=tenant_id,
+            name=data.name,
+            canvas_width_px=data.canvas_width_px,
+            canvas_height_px=data.canvas_height_px,
+            scale_meters_per_px=data.scale_meters_per_px,
+            image_filepath=data.image_filepath
+        )
+        await self.db.commit()
+        await self.db.refresh(floor_plan)
+        return FloorPlanResponse.model_validate(floor_plan)
+
+    async def get_floor_plans(self, tenant_id: uuid.UUID) -> List[FloorPlanResponse]:
+        floor_plans = await self.repo.get_floor_plans(tenant_id)
+        return [FloorPlanResponse.model_validate(fp) for fp in floor_plans]
+
+    async def get_floor_plan_layout(self, tenant_id: uuid.UUID, floor_plan_id: uuid.UUID) -> FloorPlanLayoutResponse:
+        floor_plan = await self.repo.get_floor_plan_by_id(floor_plan_id, tenant_id)
+        if not floor_plan:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Floor plan not found."
+            )
+        camera_nodes = await self.repo.get_camera_nodes_for_floor_plan(floor_plan_id, tenant_id)
+        lines = await self.repo.get_spatial_lines_for_floor_plan(floor_plan_id, tenant_id)
+        return FloorPlanLayoutResponse(
+            floor_plan=FloorPlanResponse.model_validate(floor_plan),
+            camera_nodes=[CameraNodeResponse.model_validate(c) for c in camera_nodes],
+            lines=[SpatialLineResponse.model_validate(l) for l in lines]
+        )
+
+    async def save_floor_plan_layout(
+        self,
+        tenant_id: uuid.UUID,
+        floor_plan_id: uuid.UUID,
+        data: SaveLayoutRequest
+    ) -> FloorPlanLayoutResponse:
+        try:
+            floor_plan, updated_nodes, active_lines = await self.repo.save_floor_plan_layout(
+                tenant_id=tenant_id,
+                floor_plan_id=floor_plan_id,
+                camera_nodes_data=data.camera_nodes,
+                lines_data=data.lines
+            )
+            await self.db.commit()
+            await self.db.refresh(floor_plan)
+            return FloorPlanLayoutResponse(
+                floor_plan=FloorPlanResponse.model_validate(floor_plan),
+                camera_nodes=[CameraNodeResponse.model_validate(c) for c in updated_nodes],
+                lines=[SpatialLineResponse.model_validate(l) for l in active_lines]
+            )
+        except ValueError as e:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(e)
+            )
+        except Exception as e:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to save floor plan layout: {str(e)}"
+            )
+
     async def create_camera_zone(self, tenant_id: uuid.UUID, camera_id: uuid.UUID, data: CameraZoneCreate) -> CameraZone:
         node = await self.repo.get_camera_node_by_id(camera_id, tenant_id)
         if not node:
@@ -290,6 +369,8 @@ class AdvancedPeopleAnalyticsService:
         global_track_repeat_visitors: bool = True,
         global_line_crossing_analysis: bool = True,
         global_track_occupancy: bool = True,
+        global_track_objects: bool = True,
+        global_classes_to_track: Optional[List[str]] = None,
         global_generate_video: bool = False,
         global_start_time: Optional[float] = None,
         global_end_time: Optional[float] = None,
@@ -344,6 +425,8 @@ class AdvancedPeopleAnalyticsService:
             track_repeat_visitors = item.track_repeat_visitors if item.track_repeat_visitors is not None else global_track_repeat_visitors
             line_crossing_analysis = item.line_crossing_analysis if item.line_crossing_analysis is not None else global_line_crossing_analysis
             track_occupancy = item.track_occupancy if item.track_occupancy is not None else global_track_occupancy
+            track_objects = item.track_objects if item.track_objects is not None else global_track_objects
+            classes_to_track = item.classes_to_track if item.classes_to_track is not None else global_classes_to_track
             generate_video = item.generate_video if item.generate_video is not None else global_generate_video
             start_time = item.start_time if item.start_time is not None else global_start_time
             end_time = item.end_time if item.end_time is not None else global_end_time
@@ -381,6 +464,8 @@ class AdvancedPeopleAnalyticsService:
                 track_repeat_visitors=track_repeat_visitors,
                 line_crossing_analysis=line_crossing_analysis,
                 track_occupancy=track_occupancy,
+                track_objects=track_objects,
+                classes_to_track=classes_to_track,
                 generate_video=generate_video,
                 camera_node_id=effective_camera_node_id,
                 recording_started_at=item.recording_started_at,
@@ -394,19 +479,20 @@ class AdvancedPeopleAnalyticsService:
             # Schedule Celery background task
             from application.advancedpeopleanalytics.tasks import process_advanced_people_analytics_task
             process_advanced_people_analytics_task.delay(
-                str(session.id),
-                filepath,
-                line_start,
-                line_end,
-                similarity_threshold,
-                confidence_threshold,
-                str(user_id) if user_id else None,
-                track_employees,
-                register_new_visitors,
-                track_repeat_visitors,
-                line_crossing_analysis,
-                track_occupancy,
-                generate_video
+                session_id_str=str(session.id),
+                filepath=filepath,
+                line_start=line_start,
+                line_end=line_end,
+                similarity_threshold=similarity_threshold,
+                confidence_threshold=confidence_threshold,
+                user_id_str=str(user_id) if user_id else None,
+                track_employees=track_employees,
+                register_new_visitors=register_new_visitors,
+                track_repeat_visitors=track_repeat_visitors,
+                line_crossing_analysis=line_crossing_analysis,
+                track_occupancy=track_occupancy,
+                track_objects=track_objects,
+                generate_video=generate_video
             )
 
             sessions.append(session)
@@ -494,47 +580,50 @@ class AdvancedPeopleAnalyticsService:
         tenant_id: uuid.UUID,
         user_id: Optional[uuid.UUID] = None
     ) -> AdvancedPeopleAnalyticsSession:
-        session = await self.repo.get_session_by_id(session_id, tenant_id)
-        if not session:
+        original_session = await self.repo.get_session_by_id(session_id, tenant_id)
+        if not original_session:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Analytics session not found or unauthorized access."
             )
 
-        if not session.video_path or not os.path.exists(session.video_path):
+        if not original_session.video_path or not os.path.exists(original_session.video_path):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Original video file for this session is missing or no longer available on disk."
             )
 
-        # Clear existing detection logs, crossings, and events
-        await self.repo.clear_session_results(session.id)
+        # Create a new session instance for the rerun, preserving the original completed session intact
+        new_session = AdvancedPeopleAnalyticsSession(
+            tenant_id=tenant_id,
+            video_name=original_session.video_name,
+            video_path=original_session.video_path,
+            status="processing",
+            session_type=original_session.session_type,
+            camera_node_id=original_session.camera_node_id,
+            gallery_media_id=original_session.gallery_media_id,
+            recording_started_at=original_session.recording_started_at,
+            line_start=original_session.line_start,
+            line_end=original_session.line_end,
+            similarity_threshold=original_session.similarity_threshold,
+            confidence_threshold=original_session.confidence_threshold,
+            track_employees=original_session.track_employees,
+            register_new_visitors=original_session.register_new_visitors,
+            track_repeat_visitors=original_session.track_repeat_visitors,
+            line_crossing_analysis=original_session.line_crossing_analysis,
+            track_occupancy=original_session.track_occupancy,
+            track_objects=original_session.track_objects,
+            classes_to_track=original_session.classes_to_track,
+            generate_video=original_session.generate_video,
+            start_time_sec=original_session.start_time_sec,
+            end_time_sec=original_session.end_time_sec
+        )
 
-        # Reset session state
-        session.status = "processing"
-        session.unique_person_count = None
-        session.total_person_count = None
-        session.first_time_visitor_count = None
-        session.peak_occupancy = None
-        session.average_occupancy = None
-        session.entry_count = None
-        session.exit_count = None
-        session.employee_count = None
-        session.visitor_count = None
-        session.occupancy_timeline = None
-        session.completed_at = None
-
-        if session.output_video_path and os.path.exists(session.output_video_path):
-            try:
-                os.remove(session.output_video_path)
-            except Exception:
-                pass
-        session.output_video_path = None
-
+        self.db.add(new_session)
         await self.db.commit()
-        await self.db.refresh(session)
+        await self.db.refresh(new_session)
 
-        # Reset redis progress & cancellation flags
+        # Reset redis progress & cancellation flags for the new session
         try:
             from database.redis import get_redis_client, init_redis
             redis_client = get_redis_client()
@@ -542,31 +631,32 @@ class AdvancedPeopleAnalyticsService:
                 await init_redis()
                 redis_client = get_redis_client()
             if redis_client:
-                await redis_client.delete(f"advancedpeopleanalytics:cancelled:{session.id}")
-                await redis_client.setex(f"advancedpeopleanalytics:progress:{session.id}", 3600, "0")
+                await redis_client.delete(f"advancedpeopleanalytics:cancelled:{new_session.id}")
+                await redis_client.setex(f"advancedpeopleanalytics:progress:{new_session.id}", 3600, "0")
         except Exception:
             pass
 
-        # Re-dispatch Celery worker task with stored session parameters
+        # Dispatch Celery worker task with stored session parameters
         from application.advancedpeopleanalytics.tasks import process_advanced_people_analytics_task
         process_advanced_people_analytics_task.delay(
-            str(session.id),
-            session.video_path,
-            session.line_start,
-            session.line_end,
-            session.similarity_threshold,
-            session.confidence_threshold,
-            str(user_id) if user_id else (str(session.created_by_id) if session.created_by_id else None),
-            session.track_employees,
-            session.register_new_visitors,
-            session.track_repeat_visitors,
-            session.line_crossing_analysis,
-            session.track_occupancy,
-            session.generate_video
+            session_id_str=str(new_session.id),
+            filepath=new_session.video_path,
+            line_start=new_session.line_start,
+            line_end=new_session.line_end,
+            similarity_threshold=new_session.similarity_threshold,
+            confidence_threshold=new_session.confidence_threshold,
+            user_id_str=str(user_id) if user_id else None,
+            track_employees=new_session.track_employees,
+            register_new_visitors=new_session.register_new_visitors,
+            track_repeat_visitors=new_session.track_repeat_visitors,
+            line_crossing_analysis=new_session.line_crossing_analysis,
+            track_occupancy=new_session.track_occupancy,
+            track_objects=new_session.track_objects,
+            generate_video=new_session.generate_video
         )
 
-        session.completed_percentage = 0
-        return session
+        new_session.completed_percentage = 0
+        return new_session
 
     async def register_or_update_visitor(
         self,
@@ -1375,6 +1465,37 @@ class AdvancedPeopleAnalyticsService:
         except Exception as e:
             logger.warning(f"Appearance extraction encountered issue during daily check-in: {e}")
 
+        # Save uploaded check-in photos to storage/checkin_photos
+        checkin_dir = os.path.join("storage", "checkin_photos")
+        os.makedirs(checkin_dir, exist_ok=True)
+        unique_suffix = f"{uuid.uuid4().hex[:8]}"
+        face_filename = f"face_{employee.id}_{checkin_date}_{unique_suffix}.jpg"
+        face_disk_path = os.path.join(checkin_dir, face_filename)
+        with open(face_disk_path, "wb") as f:
+            f.write(face_bytes)
+
+        app_filename = None
+        if appearance_bytes:
+            app_filename = f"app_{employee.id}_{checkin_date}_{unique_suffix}.jpg"
+            app_disk_path = os.path.join(checkin_dir, app_filename)
+            with open(app_disk_path, "wb") as f:
+                f.write(appearance_bytes)
+
+        face_url = f"/storage/checkin_photos/{face_filename}"
+        app_url = f"/storage/checkin_photos/{app_filename}" if app_filename else None
+
+        # Record daily check-in log entry
+        checkin_log = AdvancedEmployeeDailyCheckin(
+            tenant_id=tenant_id,
+            employee_id=employee.id,
+            checkin_date=checkin_date,
+            face_photo_path=face_url,
+            appearance_photo_path=app_url,
+            face_anchored=True,
+            appearance_anchored=(reid_emb is not None)
+        )
+        self.db.add(checkin_log)
+
         await self.db.commit()
 
         return DailyCheckinResponse(
@@ -1384,8 +1505,67 @@ class AdvancedPeopleAnalyticsService:
             checkin_date=checkin_date,
             face_registered=True,
             appearance_anchored=(reid_emb is not None),
+            face_photo_url=face_url,
+            appearance_photo_url=app_url,
             message=f"Successfully anchored daily check-in for {employee.first_name} {employee.last_name} for {checkin_date}."
         )
+
+    async def get_daily_checkins(
+        self,
+        tenant_id: uuid.UUID,
+        checkin_date: Optional[datetime.date] = None,
+        employee_id: Optional[uuid.UUID] = None,
+        start_date: Optional[datetime.date] = None,
+        end_date: Optional[datetime.date] = None
+    ) -> List[DailyCheckinRecordResponse]:
+        """
+        Retrieves all daily check-in anchors with optional date and employee filters.
+        """
+        from modules.employees.model import Employee
+        stmt = (
+            select(AdvancedEmployeeDailyCheckin, Employee)
+            .join(Employee, AdvancedEmployeeDailyCheckin.employee_id == Employee.id)
+            .where(
+                AdvancedEmployeeDailyCheckin.tenant_id == tenant_id,
+                AdvancedEmployeeDailyCheckin.is_delete == False
+            )
+            .order_by(
+                AdvancedEmployeeDailyCheckin.checkin_date.desc(),
+                AdvancedEmployeeDailyCheckin.created_at.desc()
+            )
+        )
+
+        if checkin_date is not None:
+            stmt = stmt.where(AdvancedEmployeeDailyCheckin.checkin_date == checkin_date)
+        if employee_id is not None:
+            stmt = stmt.where(AdvancedEmployeeDailyCheckin.employee_id == employee_id)
+        if start_date is not None:
+            stmt = stmt.where(AdvancedEmployeeDailyCheckin.checkin_date >= start_date)
+        if end_date is not None:
+            stmt = stmt.where(AdvancedEmployeeDailyCheckin.checkin_date <= end_date)
+
+        res = await self.db.execute(stmt)
+        rows = res.all()
+
+        results = []
+        for checkin, emp in rows:
+            results.append(
+                DailyCheckinRecordResponse(
+                    id=checkin.id,
+                    employee_id=emp.id,
+                    employee_name=f"{emp.first_name} {emp.last_name}",
+                    employee_code=emp.employee_code,
+                    employee_photo=emp.photo_path,
+                    checkin_date=checkin.checkin_date,
+                    face_photo_url=checkin.face_photo_path,
+                    appearance_photo_url=checkin.appearance_photo_path,
+                    face_anchored=checkin.face_anchored,
+                    appearance_anchored=checkin.appearance_anchored,
+                    created_at=checkin.created_at
+                )
+            )
+        return results
+
 
     # ==========================================
     # AREA-WISE HOURLY DWELL TIME ANALYTICS

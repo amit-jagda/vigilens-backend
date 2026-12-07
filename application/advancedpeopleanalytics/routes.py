@@ -35,11 +35,17 @@ from application.advancedpeopleanalytics.schema import (
     SubclipResponse,
     PersonDwellByPhotoResponse,
     DailyCheckinResponse,
+    DailyCheckinRecordResponse,
     HourlyDwellResponse,
     ReviewQueueCandidate,
     ReconcileIdentityRequest,
-    PhotoSearchResponse
+    PhotoSearchResponse,
+    FloorPlanCreate,
+    FloorPlanResponse,
+    FloorPlanLayoutResponse,
+    SaveLayoutRequest
 )
+
 
 router = APIRouter(prefix="/advancedpeopleanalytics", tags=["Advanced People Analytics Suite"])
 
@@ -206,6 +212,105 @@ async def delete_camera_link(
         message="Camera link deleted successfully.",
         status=status.HTTP_200_OK,
         data=None
+    )
+
+
+# ==========================================
+# FLOOR PLANS & SPATIAL LAYOUT ENDPOINTS
+# ==========================================
+
+@router.post(
+    "/floor-plans",
+    response_model=StandardResponse[FloorPlanResponse],
+    status_code=status.HTTP_201_CREATED
+)
+async def create_floor_plan(
+    data: FloorPlanCreate,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Creates a new floor plan canvas layout for the tenant.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    floor_plan = await service.create_floor_plan(tenant_id, data)
+    return StandardResponse(
+        message="Floor plan created successfully.",
+        status=status.HTTP_201_CREATED,
+        data=floor_plan
+    )
+
+
+@router.get(
+    "/floor-plans",
+    response_model=StandardResponse[List[FloorPlanResponse]],
+    status_code=status.HTTP_200_OK
+)
+async def list_floor_plans(
+    current_user: User = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Lists all floor plans for the tenant.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    floor_plans = await service.get_floor_plans(tenant_id)
+    return StandardResponse(
+        message=f"Retrieved {len(floor_plans)} floor plan(s).",
+        status=status.HTTP_200_OK,
+        data=floor_plans
+    )
+
+
+@router.get(
+    "/floor-plans/{floor_plan_id}",
+    response_model=StandardResponse[FloorPlanLayoutResponse],
+    status_code=status.HTTP_200_OK
+)
+async def get_floor_plan_layout(
+    floor_plan_id: uuid.UUID,
+    current_user: User = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves full floor plan layout including assigned camera nodes and spatial lines.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    layout = await service.get_floor_plan_layout(tenant_id, floor_plan_id)
+    return StandardResponse(
+        message="Floor plan layout retrieved successfully.",
+        status=status.HTTP_200_OK,
+        data=layout
+    )
+
+
+@router.post(
+    "/floor-plans/{floor_plan_id}/save-layout",
+    response_model=StandardResponse[FloorPlanLayoutResponse],
+    status_code=status.HTTP_200_OK
+)
+async def save_floor_plan_layout(
+    floor_plan_id: uuid.UUID,
+    data: SaveLayoutRequest,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Bulk saves the complete spatial canvas state in a single atomic transaction:
+    - Updates camera node positions (x, y) and FOV angles
+    - Upserts spatial lines (walls, corridors, boundaries)
+    - Removes omitted spatial lines for this floor plan
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    updated_layout = await service.save_floor_plan_layout(tenant_id, floor_plan_id, data)
+    return StandardResponse(
+        message="Floor plan layout saved successfully.",
+        status=status.HTTP_200_OK,
+        data=updated_layout
     )
 
 
@@ -509,6 +614,8 @@ async def process_batch_sessions(
         global_track_repeat_visitors=req_obj.track_repeat_visitors,
         global_line_crossing_analysis=req_obj.line_crossing_analysis,
         global_track_occupancy=req_obj.track_occupancy,
+        global_track_objects=req_obj.track_objects,
+        global_classes_to_track=req_obj.classes_to_track,
         global_generate_video=req_obj.generate_video,
         global_start_time=req_obj.start_time,
         global_end_time=req_obj.end_time,
@@ -868,7 +975,8 @@ async def daily_employee_checkin(
     employee_id: uuid.UUID,
     face_image: UploadFile = File(..., description="Selfie, headshot, or portrait of employee (Required)"),
     appearance_image: Optional[UploadFile] = File(None, description="Full-body outfit/clothing photo of employee today (Optional)"),
-    checkin_date: Optional[datetime.date] = Query(None, description="Date to anchor check-in to (defaults to today)"),
+    checkin_date: Optional[str] = Form(None, description="Date to anchor check-in to (YYYY-MM-DD) from multipart form"),
+    checkin_date_query: Optional[datetime.date] = Query(None, alias="checkin_date", description="Date to anchor check-in to from query parameter"),
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
@@ -885,19 +993,62 @@ async def daily_employee_checkin(
         )
     appearance_bytes = await appearance_image.read() if appearance_image else None
 
+    # Resolve date from Form body or Query parameter
+    resolved_date: Optional[datetime.date] = None
+    if checkin_date:
+        try:
+            resolved_date = datetime.date.fromisoformat(checkin_date.strip())
+        except (ValueError, TypeError):
+            pass
+    if resolved_date is None and checkin_date_query:
+        resolved_date = checkin_date_query
+
     service = AdvancedPeopleAnalyticsService(db)
     res = await service.daily_employee_checkin(
         tenant_id=tenant_id,
         employee_id=employee_id,
         face_bytes=face_bytes,
         appearance_bytes=appearance_bytes,
-        checkin_date=checkin_date
+        checkin_date=resolved_date
     )
     return StandardResponse(
         message=res.message,
         status=status.HTTP_200_OK,
         data=res
     )
+
+
+@router.get(
+    "/daily-checkins",
+    response_model=StandardResponse[List[DailyCheckinRecordResponse]],
+    status_code=status.HTTP_200_OK
+)
+async def list_daily_checkins(
+    checkin_date: Optional[datetime.date] = Query(None, description="Filter by specific check-in date (YYYY-MM-DD)"),
+    employee_id: Optional[uuid.UUID] = Query(None, description="Filter by employee UUID"),
+    start_date: Optional[datetime.date] = Query(None, description="Start date for range filter"),
+    end_date: Optional[datetime.date] = Query(None, description="End date for range filter"),
+    current_user: User = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Lists all employee daily check-in anchors with date and employee filtering.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    records = await service.get_daily_checkins(
+        tenant_id=tenant_id,
+        checkin_date=checkin_date,
+        employee_id=employee_id,
+        start_date=start_date,
+        end_date=end_date
+    )
+    return StandardResponse(
+        message=f"Successfully retrieved {len(records)} daily check-in record(s).",
+        status=status.HTTP_200_OK,
+        data=records
+    )
+
 
 
 # ==========================================

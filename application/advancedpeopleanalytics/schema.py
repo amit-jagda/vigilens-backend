@@ -1,7 +1,7 @@
 import uuid
 import datetime
-from typing import List, Optional, Dict
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from typing import List, Optional, Dict, Union, Any
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 # ==========================================
 # CAMERA & SPATIAL TOPOLOGY SCHEMAS
@@ -26,8 +26,92 @@ class CameraNodeResponse(BaseModel):
     tenant_id: uuid.UUID
     name: str
     location_label: Optional[str] = None
+    floor_plan_id: Optional[uuid.UUID] = None
+    x_coord: Optional[float] = None
+    y_coord: Optional[float] = None
+    fov_angle: Optional[float] = 0.0
     created_at: datetime.datetime
     update_at: datetime.datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CameraNodeLayoutUpdate(BaseModel):
+    id: uuid.UUID
+    x_coord: Optional[float] = None
+    y_coord: Optional[float] = None
+    fov_angle: Optional[float] = None
+
+
+class SpatialLineUpsert(BaseModel):
+    id: Optional[Union[uuid.UUID, str]] = None  # null or non-UUID = new line
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    line_type: str = "wall"
+    label: Optional[str] = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def sanitize_id(cls, v: Any) -> Optional[uuid.UUID]:
+        if not v:
+            return None
+        if isinstance(v, uuid.UUID):
+            return v
+        try:
+            return uuid.UUID(str(v))
+        except (ValueError, AttributeError):
+            return None
+
+
+class SaveLayoutRequest(BaseModel):
+    camera_nodes: List[CameraNodeLayoutUpdate] = Field(default_factory=list)
+    lines: List[SpatialLineUpsert] = Field(default_factory=list)
+
+
+class FloorPlanCreate(BaseModel):
+    name: str = Field(..., example="Ground Floor Main Layout")
+    image_filepath: Optional[str] = None
+    canvas_width_px: int = 1920
+    canvas_height_px: int = 1080
+    scale_meters_per_px: Optional[float] = None
+
+
+class SpatialLineResponse(BaseModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    floor_plan_id: uuid.UUID
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    line_type: str
+    label: Optional[str] = None
+    created_at: datetime.datetime
+    update_at: datetime.datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FloorPlanResponse(BaseModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    name: str
+    image_filepath: Optional[str] = None
+    canvas_width_px: int
+    canvas_height_px: int
+    scale_meters_per_px: Optional[float] = None
+    created_at: datetime.datetime
+    update_at: datetime.datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FloorPlanLayoutResponse(BaseModel):
+    floor_plan: FloorPlanResponse
+    camera_nodes: List[CameraNodeResponse]
+    lines: List[SpatialLineResponse]
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -115,6 +199,7 @@ class TimelineEventResponse(BaseModel):
     exit_crop_path: Optional[str] = None
     entry_crop_url: Optional[str] = None
     exit_crop_url: Optional[str] = None
+    associated_objects: Optional[List[str]] = None
 
     @computed_field
     def duration_seconds(self) -> float:
@@ -152,6 +237,8 @@ class AdvancedVideoProcessItem(BaseModel):
     track_repeat_visitors: Optional[bool] = None
     line_crossing_analysis: Optional[bool] = None
     track_occupancy: Optional[bool] = None
+    track_objects: Optional[bool] = None
+    classes_to_track: Optional[List[str]] = None
     generate_video: Optional[bool] = None
     start_time: Optional[float] = None
     end_time: Optional[float] = None
@@ -172,6 +259,8 @@ class ProcessAdvancedVideosRequest(BaseModel):
     track_repeat_visitors: bool = True
     line_crossing_analysis: bool = True
     track_occupancy: bool = True
+    track_objects: bool = True
+    classes_to_track: Optional[List[str]] = None
     generate_video: bool = False
     start_time: Optional[float] = None
     end_time: Optional[float] = None
@@ -197,6 +286,8 @@ class AdvancedPeopleAnalyticsSessionResponse(BaseModel):
     track_repeat_visitors: bool
     line_crossing_analysis: bool
     track_occupancy: bool
+    track_objects: bool = True
+    classes_to_track: Optional[List[str]] = None
     generate_video: bool = False
     start_time_sec: Optional[float] = None
     end_time_sec: Optional[float] = None
@@ -210,6 +301,7 @@ class AdvancedPeopleAnalyticsSessionResponse(BaseModel):
     employee_count: Optional[int] = None
     visitor_count: Optional[int] = None
     occupancy_timeline: Optional[List[dict]] = None
+    detected_objects_summary: Optional[Dict[str, int]] = None
     completed_percentage: Optional[int] = 0
     created_at: datetime.datetime
     completed_at: Optional[datetime.datetime] = None
@@ -364,7 +456,24 @@ class DailyCheckinResponse(BaseModel):
     checkin_date: datetime.date
     face_registered: bool
     appearance_anchored: bool
+    face_photo_url: Optional[str] = None
+    appearance_photo_url: Optional[str] = None
     message: str
+
+
+class DailyCheckinRecordResponse(BaseModel):
+    id: uuid.UUID
+    employee_id: uuid.UUID
+    employee_name: str
+    employee_code: Optional[str] = None
+    employee_photo: Optional[str] = None
+    checkin_date: datetime.date
+    face_photo_url: str
+    appearance_photo_url: Optional[str] = None
+    face_anchored: bool = True
+    appearance_anchored: bool = False
+    created_at: datetime.datetime
+
 
 
 class HourlyAreaDwellItem(BaseModel):
