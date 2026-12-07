@@ -1,4 +1,5 @@
 import os
+import json
 import uuid
 import cv2
 import logging
@@ -326,6 +327,7 @@ async def _process_video_job(
 
     employee_dict = {str(emp.id): emp for emp, emb in (employee_cache or []) if hasattr(emp, "id")}
     active_tracks = {}
+    session_match_logs = []
     occupancy_history = []
     peak_occupancy_so_far = 0
 
@@ -520,12 +522,14 @@ async def _process_video_job(
                         "identity_id": None,
                         "identity_source": "tracking",
                         "identity_confidence": 0.5,
+                        "identity_state": "unknown",  # A3: unknown -> tentative (ReID) -> confirmed (face_verified)
+                        "face_verified": False,       # A3: True ONLY from Phase 1 face match passing quality gates
+                        "face_confirmed": False,      # Kept for backward compatibility
                         "reid_embedding": None,
                         "is_segmented": False,
                         "mask_coverage": None,
                         "current_zones": set(),
                         "associated_objects": set(),
-                        "face_confirmed": False,
                         "best_face_quality": 0.0,
                         "best_bbox_height": bbox_height,
                         "face_shots_count": 0,
@@ -546,11 +550,16 @@ async def _process_video_job(
                 should_check_face = (
                     face_shots < max_face_shots and
                     is_close_enough_for_face and
-                    (not track_info["face_confirmed"] or is_significantly_closer or is_confidence_marginal) and
+                    (not track_info.get("face_verified") or is_significantly_closer or is_confidence_marginal) and
                     (processed_frame_idx % 2 == 0 or face_shots == 0)
                 )
+
+                # A1 & A5: Quality-gated ReID extraction. Bbox height must be >= REID_MIN_BBOX_HEIGHT (default 100).
+                # Suspend every-8th-frame re-harvesting until Phase B (fixes D6 gallery self-poisoning).
+                REID_MIN_BBOX_HEIGHT = int(os.getenv("REID_MIN_BBOX_HEIGHT", getattr(settings, "REID_MIN_BBOX_HEIGHT", 100)))
                 should_extract_reid = (
-                    (track_info["reid_embedding"] is None or (track_info.get("person_type") == "employee" and processed_frame_idx % 8 == 0)) and
+                    track_info["reid_embedding"] is None and
+                    bbox_height >= REID_MIN_BBOX_HEIGHT and
                     (mask_coverage is None or mask_coverage >= 0.35)
                 )
 
@@ -559,22 +568,10 @@ async def _process_video_job(
                     
                     if should_extract_reid and body_crop is not None and body_crop.size > 0:
                         reid_vec = reid_service.extract_embedding(body_crop)
-                        if reid_vec is not None:
-                            if track_info["reid_embedding"] is None:
-                                track_info["reid_embedding"] = reid_vec.tolist()
-                                track_info["is_segmented"] = person_mask is not None
-                                track_info["mask_coverage"] = mask_coverage
-                            elif track_info.get("identity_id") and track_info.get("person_type") == "employee":
-                                # Multi-view viewpoint anchoring (captures both front, side, and back views as person walks)
-                                t_v = np.array(reid_vec, dtype=np.float32)
-                                t_n = np.linalg.norm(t_v)
-                                if t_n > 0:
-                                    t_unit = t_v / t_n
-                                    sims = [float(np.dot(t_unit, e)) for i, e in session_reid_cache if i.id == track_info["identity_id"]]
-                                    if not sims or max(sims) < 0.85:
-                                        matching_ident = next((i for i, e in session_reid_cache if i.id == track_info["identity_id"]), None)
-                                        if matching_ident:
-                                            session_reid_cache.append((matching_ident, t_unit))
+                        if reid_vec is not None and track_info["reid_embedding"] is None:
+                            track_info["reid_embedding"] = reid_vec.tolist()
+                            track_info["is_segmented"] = person_mask is not None
+                            track_info["mask_coverage"] = mask_coverage
 
                     faces = []
                     face_crop = None
@@ -622,36 +619,68 @@ async def _process_video_job(
                     env_face_thresh = os.getenv("ADVANCED_FACE_SIMILARITY_THRESHOLD")
                     FACE_SIMILARITY_THRESHOLD = float(env_face_thresh) if env_face_thresh is not None else map_similarity_threshold(similarity_threshold)
                     REID_SIMILARITY_THRESHOLD = float(os.getenv("ADVANCED_REID_SIMILARITY_THRESHOLD", getattr(settings, "ADVANCED_REID_SIMILARITY_THRESHOLD", 0.65)))
+                    REID_MID_SIMILARITY_THRESHOLD = float(os.getenv("REID_MID_SIMILARITY_THRESHOLD", getattr(settings, "REID_MID_SIMILARITY_THRESHOLD", 0.72)))
+                    REID_MARGIN = float(os.getenv("REID_MARGIN", getattr(settings, "REID_MARGIN", 0.05)))
+                    time_window = max(0.40, 2.0 / max(1.0, processing_fps))
 
                     # PHASE 1: Face Recognition against Employee Cache (with quality-based identity refinement)
                     match_emp = None
                     best_cand_emp = None
                     best_cand_sim = -1.0
+                    all_face_cands = []
                     if track_employees and employee_cache and face_embedding is not None:
-                        match_emp = find_best_match_in_cache(face_embedding, employee_cache, FACE_SIMILARITY_THRESHOLD)
-                        if not match_emp:
-                            t_norm = np.linalg.norm(face_embedding)
-                            t_normed = face_embedding / t_norm if t_norm > 0 else face_embedding
-                            for emp, ref_emb in employee_cache:
-                                r_norm = np.linalg.norm(ref_emb)
-                                r_normed = ref_emb / r_norm if r_norm > 0 else ref_emb
-                                sim_val = float(np.dot(t_normed, r_normed))
-                                if sim_val > best_cand_sim:
-                                    best_cand_sim = sim_val
-                                    best_cand_emp = emp
+                        t_norm = np.linalg.norm(face_embedding)
+                        t_normed = face_embedding / t_norm if t_norm > 0 else face_embedding
+                        emp_scores = {}
+                        for emp, ref_emb in employee_cache:
+                            r_norm = np.linalg.norm(ref_emb)
+                            r_normed = ref_emb / r_norm if r_norm > 0 else ref_emb
+                            sim_val = float(np.dot(t_normed, r_normed))
+                            if emp.id not in emp_scores or sim_val > emp_scores[emp.id]["sim"]:
+                                emp_scores[emp.id] = {"emp": emp, "sim": sim_val}
 
+                        all_face_cands = sorted(emp_scores.values(), key=lambda x: x["sim"], reverse=True)
+                        if all_face_cands:
+                            best_cand_emp = all_face_cands[0]["emp"]
+                            best_cand_sim = all_face_cands[0]["sim"]
+                            if best_cand_sim >= FACE_SIMILARITY_THRESHOLD:
+                                match_emp = (best_cand_emp, best_cand_sim)
+
+                    rejection_reason_face = None
                     if match_emp:
                         employee, sim = match_emp
-                        claimed_by_other = any(
-                            t_id != tracker_id and t.get("employee_id") == employee.id and t.get("face_confirmed") and abs(timestamp_sec - t.get("last_seen", 0)) < 0.25
-                            for t_id, t in active_tracks.items()
-                        )
-                        
-                        # Check if this match is stronger or upgrades previous classification
+                        # Check exclusivity within time_window (A4)
+                        claimed_by_other = False
+                        for t_id, t in active_tracks.items():
+                            if t_id == tracker_id:
+                                continue
+                            if abs(timestamp_sec - t.get("last_seen", 0)) <= time_window and t.get("employee_id") == employee.id:
+                                if t.get("face_verified"):
+                                    # Other track is already face-verified for this employee!
+                                    claimed_by_other = True
+                                    rejection_reason_face = f"claimed_by_face_track_{t_id}"
+                                    break
+                                else:
+                                    # Other track only had tentative ReID match!
+                                    # Face-verified holder always wins over a ReID candidate (A3/A4)
+                                    logger.info(
+                                        f"🔄 [Track #{tracker_id}] Face-verified employee {employee.first_name} {employee.last_name} "
+                                        f"supersedes tentative ReID match on Track #{t_id}. Revoking Track #{t_id}."
+                                    )
+                                    t["employee_id"] = None
+                                    t["employee_name"] = None
+                                    t["employee_code"] = None
+                                    t["person_type"] = "visitor"
+                                    t["identity_state"] = "unknown"
+                                    t["identity_source"] = "tracking"
+                                    t["identity_confidence"] = 0.5
+                                    t["face_verified"] = False
+                                    t["face_confirmed"] = False
+
                         prev_sim = track_info.get("identity_confidence", 0.0)
                         should_upgrade_match = (
                             not claimed_by_other and
-                            (not track_info["face_confirmed"] or sim > (prev_sim + 0.03) or track_info.get("employee_id") != employee.id)
+                            (not track_info.get("face_verified") or sim > (prev_sim + 0.03) or track_info.get("employee_id") != employee.id)
                         )
 
                         if should_upgrade_match:
@@ -661,53 +690,24 @@ async def _process_video_job(
                             track_info["employee_code"] = employee.employee_code
                             track_info["identity_source"] = "face"
                             track_info["identity_confidence"] = float(sim)
+                            track_info["face_verified"] = True
                             track_info["face_confirmed"] = True
+                            track_info["identity_state"] = "confirmed"
 
                             logger.info(
-                                f"{CLR_GRN}  👤 [Track #{tracker_id}] EMPLOYEE IDENTIFIED / REFINED: {track_info['employee_name']} "
+                                f"{CLR_GRN}  👤 [Track #{tracker_id}] EMPLOYEE IDENTIFIED / REFINED (FACE): {track_info['employee_name']} "
                                 f"(Code: {track_info['employee_code']}) | Face Confidence: {sim*100:.1f}% (Quality: {current_face_quality:.1f}){CLR_RST}"
                             )
 
-                            # Register/retrieve employee identity in Advanced Analytics
                             emp_identity = await repo.get_or_create_employee_identity(
                                 tenant_id=session.tenant_id,
                                 employee_id=employee.id,
                                 employee_name=track_info["employee_name"]
                             )
-                            prev_temp_id = track_info.get("identity_id")
                             track_info["identity_id"] = emp_identity.id
 
-                            # Deactivate older appearance embeddings for this employee (older than video_date)
-                            await repo.deactivate_old_appearance_embeddings(emp_identity.id, video_date)
-
-                            # Save Video Date's Body/Clothes Appearance Embedding ONLY on genuine face confirmation
-                            if track_info["reid_embedding"]:
-                                await repo.create_person_embedding(
-                                    identity_id=emp_identity.id,
-                                    embedding=track_info["reid_embedding"],
-                                    bbox=[x1, y1, x2, y2],
-                                    timestamp=timestamp_sec,
-                                    embedding_type="appearance",
-                                    is_segmented=track_info.get("is_segmented", person_mask is not None),
-                                    mask_coverage=track_info.get("mask_coverage"),
-                                    recorded_date=video_date,
-                                    is_active=True,
-                                    face_anchored=True
-                                )
-
-                                # CRITICAL: LIVE SYNC IN-MEMORY REID CACHE
-                                t_v = np.array(track_info["reid_embedding"], dtype=np.float32)
-                                t_n = np.linalg.norm(t_v)
-                                if t_n > 0:
-                                    t_unit = t_v / t_n
-                                    # Remove any temporary visitor identity or old entry for this employee
-                                    session_reid_cache = [
-                                        (i, e) for i, e in session_reid_cache
-                                        if i.id != emp_identity.id and (prev_temp_id is None or i.id != prev_temp_id)
-                                    ]
-                                    session_reid_cache.append((emp_identity, t_unit))
-
-                            # Save PERMANENT Face Embedding (Never deactivated across dates)
+                            # A5: Suspend single-event appearance harvesting until Phase B.
+                            # Only store permanent Face Embedding (Never deactivated across dates)
                             if face_embedding is not None:
                                 await repo.create_person_embedding(
                                     identity_id=emp_identity.id,
@@ -722,46 +722,111 @@ async def _process_video_job(
                                     face_anchored=True
                                 )
                     else:
-                        if not track_info.get("face_confirmed") and best_cand_emp is not None and best_cand_sim > 0.15:
+                        if not track_info.get("face_verified") and best_cand_emp is not None and best_cand_sim > 0.15:
                             logger.info(
                                 f"  🔍 [Track #{tracker_id}] Face scanned -> Closest Match: {best_cand_emp.first_name} {best_cand_emp.last_name} "
                                 f"({best_cand_sim*100:.1f}%) | Required Threshold: {FACE_SIMILARITY_THRESHOLD*100:.1f}%"
                             )
+                        if match_emp is None and all_face_cands:
+                            rejection_reason_face = f"below_threshold_{best_cand_sim:.3f}_vs_{FACE_SIMILARITY_THRESHOLD:.3f}"
 
-                    # PHASE 2: If no face matched or face is not visible, check Full-Body ReID Appearance in memory (0ms)
-                    if track_info["reid_embedding"] and not track_info["face_confirmed"]:
-                        match_vis = None
-                        all_cand_sims = []
-                        if track_repeat_visitors and session_reid_cache:
-                            t_vec = np.array(track_info["reid_embedding"], dtype=np.float32)
-                            t_norm = np.linalg.norm(t_vec)
-                            if t_norm > 0:
-                                t_unit = t_vec / t_norm
-                                best_vis, best_sim = None, 0.0
-                                for v_ident, v_emb in session_reid_cache:
-                                    sim = float(np.dot(t_unit, v_emb))
-                                    all_cand_sims.append((v_ident, sim))
-                                    
-                                    # Target similarity threshold: Adaptive (0.58) for face-anchored employees across front/back angle shifts,
-                                    # and standard threshold for unknown general visitors
-                                    req_thresh = 0.58 if (v_ident.is_employee or v_ident.visitor_name) else REID_SIMILARITY_THRESHOLD
-                                    if sim >= req_thresh and sim > best_sim:
-                                        best_sim = sim
-                                        best_vis = v_ident
-                                if best_vis is not None:
-                                    match_vis = (best_vis, best_sim)
+                    # PHASE 2: Full-Body ReID Appearance in memory (0ms)
+                    # A1: Minimum height gate: skip ReID matching if bbox_height < REID_MIN_BBOX_HEIGHT (100px)
+                    # A3: Only run if not face_verified (ReID can never earn face_verified authority)
+                    rejection_reason_reid = None
+                    ranked_cands = []
+                    if track_info["reid_embedding"] and not track_info.get("face_verified"):
+                        if bbox_height < REID_MIN_BBOX_HEIGHT:
+                            rejection_reason_reid = f"below_height_gate_{bbox_height}_lt_{REID_MIN_BBOX_HEIGHT}"
+                        else:
+                            distinct_cands = {}
+                            if track_repeat_visitors and session_reid_cache:
+                                t_vec = np.array(track_info["reid_embedding"], dtype=np.float32)
+                                t_norm = np.linalg.norm(t_vec)
+                                if t_norm > 0:
+                                    t_unit = t_vec / t_norm
+                                    for v_ident, v_emb in session_reid_cache:
+                                        sim = float(np.dot(t_unit, v_emb))
+                                        ident_key = v_ident.id
+                                        if ident_key not in distinct_cands or sim > distinct_cands[ident_key]["sim"]:
+                                            distinct_cands[ident_key] = {
+                                                "ident": v_ident,
+                                                "sim": sim,
+                                                "is_employee": bool(v_ident.is_employee),
+                                                "employee_id": v_ident.employee_id if v_ident.is_employee else None,
+                                                "name": (
+                                                    f"{v_ident.visitor_name or v_ident.employee_id}"
+                                                    if v_ident.is_employee else (v_ident.visitor_name or f"Identity {str(v_ident.id)[:8]}")
+                                                )
+                                            }
 
-                        if match_vis:
-                            visitor, sim = match_vis
-                            # Only block if ANOTHER track is currently in the same frame simultaneously
-                            claimed_by_other = any(
-                                t_id != tracker_id and t.get("identity_id") == visitor.id and abs(timestamp_sec - t.get("last_seen", 0)) < 0.25
-                                for t_id, t in active_tracks.items()
-                            )
-                            if not claimed_by_other:
+                            ranked_cands = sorted(distinct_cands.values(), key=lambda x: x["sim"], reverse=True)
+
+                            # Helper to check if candidate is claimed by another track in same frame/time window (A4)
+                            def is_claimed(c):
+                                cand_ident_id = c["ident"].id
+                                cand_emp_id = c["employee_id"]
+                                for t_id, t in active_tracks.items():
+                                    if t_id == tracker_id:
+                                        continue
+                                    if abs(timestamp_sec - t.get("last_seen", 0)) <= time_window:
+                                        if t.get("identity_id") is not None and t.get("identity_id") == cand_ident_id:
+                                            return True, f"claimed_identity_by_track_{t_id}"
+                                        if cand_emp_id is not None and t.get("employee_id") == cand_emp_id:
+                                            return True, f"claimed_employee_by_track_{t_id}"
+                                return False, None
+
+                            chosen_reid_cand = None
+                            if ranked_cands:
+                                top1 = ranked_cands[0]
+                                top2 = ranked_cands[1] if len(ranked_cands) > 1 else None
+                                top3 = ranked_cands[2] if len(ranked_cands) > 2 else None
+
+                                # Threshold & Margin Gate (A1):
+                                # For 100-200px: stricter threshold (start 0.72) and margin >= 0.05
+                                # For >=200px: standard threshold (0.58 if face-anchored employee, else REID_SIMILARITY_THRESHOLD) and margin >= 0.05
+                                top1_req = REID_MID_SIMILARITY_THRESHOLD if bbox_height < 200 else (0.58 if top1["is_employee"] else REID_SIMILARITY_THRESHOLD)
+                                margin_1_2 = top1["sim"] - (top2["sim"] if top2 else 0.0)
+
+                                if top1["sim"] < top1_req:
+                                    rejection_reason_reid = f"below_threshold_{top1['sim']:.3f}_vs_{top1_req:.3f}"
+                                elif margin_1_2 < REID_MARGIN:
+                                    rejection_reason_reid = f"insufficient_margin_{margin_1_2:.3f}_vs_{REID_MARGIN}"
+                                else:
+                                    claimed, claim_reason = is_claimed(top1)
+                                    if not claimed:
+                                        chosen_reid_cand = top1
+                                    else:
+                                        # Top-2 fallback rule: promoting candidate #2 requires it to clear threshold
+                                        # and have real margin over #3. A 36% vs 35% pair means "unknown", not runner-up.
+                                        if top2:
+                                            top2_req = REID_MID_SIMILARITY_THRESHOLD if bbox_height < 200 else (0.58 if top2["is_employee"] else REID_SIMILARITY_THRESHOLD)
+                                            margin_2_3 = top2["sim"] - (top3["sim"] if top3 else 0.0)
+                                            if top2["sim"] >= top2_req and margin_2_3 >= REID_MARGIN:
+                                                c2_claimed, c2_reason = is_claimed(top2)
+                                                if not c2_claimed:
+                                                    logger.info(
+                                                        f"🔀 [Track #{tracker_id}] Top candidate {top1['name']} claimed by another track; "
+                                                        f"falling back to Candidate #2 {top2['name']} ({top2['sim']*100:.1f}%, margin {margin_2_3:.2f})."
+                                                    )
+                                                    chosen_reid_cand = top2
+                                                else:
+                                                    rejection_reason_reid = f"c1_{claim_reason}_and_c2_{c2_reason}"
+                                            else:
+                                                rejection_reason_reid = f"c1_{claim_reason}_and_c2_failed_gate"
+                                        else:
+                                            rejection_reason_reid = claim_reason
+
+                            if chosen_reid_cand is not None:
+                                visitor = chosen_reid_cand["ident"]
+                                sim = chosen_reid_cand["sim"]
                                 track_info["identity_id"] = visitor.id
                                 track_info["identity_source"] = "reid"
                                 track_info["identity_confidence"] = float(sim)
+                                track_info["identity_state"] = "tentative"
+                                track_info["face_verified"] = False
+                                track_info["face_confirmed"] = False  # A3: NEVER True on ReID match!
+
                                 if visitor.is_employee and visitor.employee_id:
                                     emp_obj = employee_dict.get(str(visitor.employee_id))
                                     if emp_obj:
@@ -769,20 +834,14 @@ async def _process_video_job(
                                         track_info["employee_id"] = visitor.employee_id
                                         track_info["employee_name"] = f"{emp_obj.first_name} {emp_obj.last_name}"
                                         track_info["employee_code"] = emp_obj.employee_code
-                                        track_info["face_confirmed"] = True
                                         logger.info(
                                             f"{CLR_YG}  👤 [Track #{tracker_id}] EMPLOYEE RE-MATCHED VIA REID: {track_info['employee_name']} "
-                                            f"(Code: {track_info['employee_code']}) | ReID Similarity: {sim*100:.1f}%{CLR_RST}"
+                                            f"(Code: {track_info['employee_code']}) | ReID Similarity: {sim*100:.1f}% (tentative){CLR_RST}"
                                         )
                                     else:
-                                        # Deleted / unlisted employee: downgrade to visitor, do NOT use old employee name
                                         track_info["person_type"] = "visitor"
                                         track_info["employee_id"] = None
                                         track_info["employee_name"] = None
-                                        logger.info(
-                                            f"{CLR_CYAN}  🏷️ [Track #{tracker_id}] VISITOR MATCHED (Inactive employee record): Identity {str(visitor.id)[:8]} "
-                                            f"| ReID Similarity: {sim*100:.1f}%{CLR_RST}"
-                                        )
                                 elif visitor.visitor_name:
                                     track_info["visitor_name"] = visitor.visitor_name
                                     logger.info(
@@ -794,58 +853,51 @@ async def _process_video_job(
                                         f"{CLR_CYAN}  🏷️ [Track #{tracker_id}] VISITOR MATCHED: Identity {str(visitor.id)[:8]} "
                                         f"| ReID Similarity: {sim*100:.1f}%{CLR_RST}"
                                     )
-                        elif register_new_visitors and track_info["identity_id"] is None:
-                            # Diagnostic logging when closest candidate is below threshold
-                            if all_cand_sims:
-                                top_cand, top_sim = max(all_cand_sims, key=lambda x: x[1])
-                                top_name = (
-                                    f"Employee {top_cand.visitor_name or top_cand.employee_id}" 
-                                    if top_cand.is_employee else (top_cand.visitor_name or f"Identity {str(top_cand.id)[:8]}")
-                                )
-                                req_th = 0.58 if top_cand.is_employee else REID_SIMILARITY_THRESHOLD
-                                logger.info(
-                                    f"  🔍 [Track #{tracker_id}] ReID appearance scan -> Closest: {top_name} ({top_sim*100:.1f}%) | Required Threshold: {req_th*100:.1f}%"
-                                )
+                            elif register_new_visitors and track_info["identity_id"] is None and bbox_height >= REID_MIN_BBOX_HEIGHT:
+                                visitor = await repo.create_person_identity(session.tenant_id, class_id=0)
+                                track_info["identity_id"] = visitor.id
+                                track_info["identity_source"] = "reid"
+                                track_info["identity_confidence"] = 0.40
+                                track_info["identity_state"] = "tentative"
+                                track_info["face_verified"] = False
+                                track_info["face_confirmed"] = False
 
-                            visitor = await repo.create_person_identity(session.tenant_id, class_id=0)
-                            track_info["identity_id"] = visitor.id
-                            track_info["identity_source"] = "reid"
-                            track_info["identity_confidence"] = 0.40
+                                t_v = np.array(track_info["reid_embedding"], dtype=np.float32)
+                                t_n = np.linalg.norm(t_v)
+                                if t_n > 0:
+                                    session_reid_cache.append((visitor, t_v / t_n))
 
-                            # Add to in-memory cache for instant matching on future frames
-                            t_v = np.array(track_info["reid_embedding"], dtype=np.float32)
-                            t_n = np.linalg.norm(t_v)
-                            if t_n > 0:
-                                session_reid_cache.append((visitor, t_v / t_n))
+                                logger.info(f"{CLR_YEL}  ✨ [Track #{tracker_id}] NEW VISITOR REGISTERED: Identity {str(visitor.id)[:8]}{CLR_RST}")
 
-                            logger.info(f"{CLR_YEL}  ✨ [Track #{tracker_id}] NEW VISITOR REGISTERED: Identity {str(visitor.id)[:8]}{CLR_RST}")
-
-                            await repo.create_person_embedding(
-                                identity_id=visitor.id,
-                                embedding=track_info["reid_embedding"],
-                                bbox=[x1, y1, x2, y2],
-                                timestamp=timestamp_sec,
-                                embedding_type="appearance",
-                                is_segmented=track_info.get("is_segmented", person_mask is not None),
-                                mask_coverage=track_info.get("mask_coverage"),
-                                recorded_date=video_date,
-                                is_active=True,
-                                face_anchored=False
-                            )
-
-                            if face_embedding is not None:
-                                await repo.create_person_embedding(
-                                    identity_id=visitor.id,
-                                    embedding=face_embedding.tolist() if hasattr(face_embedding, "tolist") else list(face_embedding),
-                                    bbox=[x1, y1, x2, y2],
-                                    timestamp=timestamp_sec,
-                                    embedding_type="face",
-                                    is_segmented=False,
-                                    mask_coverage=None,
-                                    recorded_date=video_date,
-                                    is_active=True,
-                                    face_anchored=False
-                                )
+                    # A6: Record match attempt in session_match_logs
+                    if should_check_face or (track_info["reid_embedding"] is not None and not track_info.get("face_verified")):
+                        f_w = fx2 - fx1 if matched_face else 0
+                        f_h = fy2 - fy1 if matched_face else 0
+                        session_match_logs.append({
+                            "frame_idx": processed_frame_idx,
+                            "timestamp_sec": round(timestamp_sec, 2),
+                            "tracker_id": tracker_id,
+                            "crop_w": int(x2 - x1),
+                            "crop_h": int(bbox_height),
+                            "face_detected": matched_face is not None,
+                            "face_size": [int(f_w), int(f_h)] if matched_face else None,
+                            "face_det_score": round(float(matched_face.get("det_score", 0.0)), 3) if matched_face else None,
+                            "phase1_top_cands": [
+                                {"name": f"{c['emp'].first_name} {c['emp'].last_name}", "score": round(float(c["sim"]), 3)}
+                                for c in all_face_cands[:3]
+                            ],
+                            "phase1_rejection": rejection_reason_face,
+                            "phase2_top_cands": [
+                                {"name": c["name"], "score": round(float(c["sim"]), 3)}
+                                for c in ranked_cands[:3]
+                            ],
+                            "phase2_rejection": rejection_reason_reid,
+                            "chosen_id": str(track_info.get("employee_id") or track_info.get("identity_id") or ""),
+                            "chosen_name": track_info.get("employee_name") or track_info.get("visitor_name"),
+                            "identity_source": track_info.get("identity_source"),
+                            "identity_state": track_info.get("identity_state"),
+                            "face_verified": track_info.get("face_verified", False)
+                        })
 
 
                 # Check Virtual Line Crossing Vector
@@ -876,7 +928,7 @@ async def _process_video_job(
                             event_type=zone.zone_type,
                             real_world_time=real_time_now,
                             reid_embedding=track_info.get("reid_embedding"),
-                            face_confirmed=track_info["face_confirmed"],
+                            face_confirmed=track_info.get("face_verified", False),
                             confidence=track_info["identity_confidence"],
                             mask_coverage=track_info.get("mask_coverage")
                         )
@@ -1056,6 +1108,15 @@ async def _process_video_job(
         from services.storage import storage_client
         storage_client.upload_file(output_path, output_path)
 
+    # A6: Dump session match logs to JSON
+    try:
+        match_log_path = os.path.join(user_outputs_dir, f"identity_matches_{session.id}.json")
+        with open(match_log_path, "w", encoding="utf-8") as f:
+            json.dump(session_match_logs, f, indent=2)
+        logger.info(f"📊 [Session {session.id}] Identity match attempt log saved to: {match_log_path} ({len(session_match_logs)} entries)")
+    except Exception as e:
+        logger.warning(f"Failed to dump identity match log for session {session.id}: {e}")
+
     avg_occ = float(np.mean([item["occupancy"] for item in occupancy_history])) if occupancy_history else 0.0
     total_person_count = len(active_tracks)
     emp_count = sum(1 for info in active_tracks.values() if info["person_type"] == "employee")
@@ -1229,7 +1290,21 @@ def run_cross_camera_association_task(session_id_str: str):
                                 )
 
                                 # Propagate employee or visitor identity across cameras
+                                # A2: Same-camera overlap check in cross-camera post-task (fixes D4)
                                 if from_evt.employee_id and not to_evt.employee_id:
+                                    has_conflict = any(
+                                        other_evt.id != to_evt.id and
+                                        other_evt.employee_id == from_evt.employee_id and
+                                        max(other_evt.started_at, to_evt.started_at) <= min(other_evt.ended_at, to_evt.ended_at)
+                                        for other_evt in to_events
+                                    )
+                                    if has_conflict:
+                                        logger.info(
+                                            f"🚫 [Cross-Camera Link Rejected] Employee {from_evt.employee_id} "
+                                            f"already holds an overlapping tracklet in target session {target_sess.id}."
+                                        )
+                                        continue
+
                                     to_evt.employee_id = from_evt.employee_id
                                     to_evt.person_type = "employee"
                                     to_evt.identity_source = "face+reid"
