@@ -18,7 +18,9 @@ async def init_redis() -> None:
     try:
         redis_client = aioredis.Redis.from_url(
             settings.REDIS_URL,
-            decode_responses=True
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
         )
         # Verify connection
         await redis_client.ping()

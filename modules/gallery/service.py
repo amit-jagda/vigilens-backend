@@ -4,12 +4,22 @@ from typing import List, Optional
 from fastapi import UploadFile, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from configs.base import settings
 from modules.gallery.repository import GalleryRepository
 from modules.gallery.model import GalleryMedia
 from shared.utils.image import convert_and_save_image
 
 GALLERY_DIR = os.path.join("storage", "gallery")
 os.makedirs(GALLERY_DIR, exist_ok=True)
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
+
+
+def _is_local_footage_path(filepath: Optional[str]) -> bool:
+    if not filepath:
+        return False
+    norm = filepath.replace("\\", "/").lstrip("./")
+    base = settings.LOCAL_FOOTAGE_DIR.replace("\\", "/").strip("/")
+    return norm.startswith(f"{base}/") or norm == base
 
 class GalleryService:
     def __init__(self, db: AsyncSession):
@@ -73,6 +83,59 @@ class GalleryService:
         await self.db.commit()
         return results
 
+    async def sync_local_footage_folder(self, tenant_id: uuid.UUID) -> tuple[int, int]:
+        """
+        Scans settings.LOCAL_FOOTAGE_DIR recursively for video files and registers
+        them in GalleryMedia pointing directly to the mounted path (zero file copy).
+        """
+        from sqlalchemy import select, and_
+
+        root_dir = settings.LOCAL_FOOTAGE_DIR
+        if not os.path.isdir(root_dir):
+            return 0, 0
+
+        discovered: list[tuple[str, str]] = []
+        for current_root, _, files in os.walk(root_dir):
+            for fname in sorted(files):
+                ext = os.path.splitext(fname)[1].lower()
+                if ext not in VIDEO_EXTENSIONS:
+                    continue
+                full_path = os.path.join(current_root, fname)
+                rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
+                storage_path = f"{root_dir.replace(chr(92), '/').rstrip('/')}/{rel_path}"
+                discovered.append((rel_path, storage_path))
+
+        if not discovered:
+            return 0, 0
+
+        existing_res = await self.db.execute(
+            select(GalleryMedia.filepath).where(
+                and_(
+                    GalleryMedia.tenant_id == tenant_id,
+                    GalleryMedia.is_delete == False,
+                )
+            )
+        )
+        existing_paths = {row[0].replace("\\", "/") for row in existing_res.fetchall() if row[0]}
+
+        added = 0
+        for rel_path, storage_path in discovered:
+            if storage_path in existing_paths:
+                continue
+            media = await self.repo.create_gallery_media(
+                tenant_id=tenant_id,
+                filename=rel_path,
+                filepath=storage_path,
+                media_type="video",
+            )
+            media.status = "completed"
+            added += 1
+
+        if added > 0:
+            await self.db.commit()
+
+        return added, len(discovered)
+
     async def get_media_details(self, media_id: uuid.UUID, tenant_id: uuid.UUID) -> Optional[GalleryMedia]:
         """Retrieve gallery media metadata."""
         return await self.repo.get_media_by_id(media_id, tenant_id)
@@ -90,9 +153,9 @@ class GalleryService:
                 detail="Gallery media source not found or unauthorized access."
             )
 
-        # Delete physical raw and processed files
+        # Delete physical raw and processed files (never delete external mounted local footage)
         from services.storage import storage_client
-        if media.filepath:
+        if media.filepath and not _is_local_footage_path(media.filepath):
             try:
                 storage_client.delete_file(media.filepath)
             except Exception:
@@ -113,7 +176,7 @@ class GalleryService:
         from services.storage import storage_client
         deleted_count = 0
         for filepath in filepaths:
-            if filepath:
+            if filepath and not _is_local_footage_path(filepath):
                 try:
                     storage_client.delete_file(filepath)
                     deleted_count += 1

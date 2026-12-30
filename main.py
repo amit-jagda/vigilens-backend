@@ -18,6 +18,7 @@ from modules.activity.routes import router as activity_router
 from modules.smokingdetect.routes import router as smokingdetect_router
 from modules.gallery.routes import router as gallery_router
 from application.advancedpeopleanalytics.routes import router as advancedpeopleanalytics_router
+from application.audiosummary.routes import router as audiosummary_router
 from application.sql_agent.routes import router as assistant_router
 from modules.settings.routes import router as settings_router
 
@@ -147,6 +148,7 @@ app.include_router(activity_router, prefix=settings.API_V1_STR)
 app.include_router(smokingdetect_router, prefix=settings.API_V1_STR)
 app.include_router(gallery_router, prefix=settings.API_V1_STR)
 app.include_router(advancedpeopleanalytics_router, prefix=settings.API_V1_STR)
+app.include_router(audiosummary_router, prefix=settings.API_V1_STR)
 app.include_router(assistant_router, prefix=settings.API_V1_STR)
 app.include_router(settings_router, prefix=settings.API_V1_STR)
 
@@ -195,6 +197,74 @@ async def startup_event():
                         is_delete BOOLEAN DEFAULT FALSE,
                         created_at TIMESTAMPTZ DEFAULT NOW(),
                         update_at TIMESTAMPTZ DEFAULT NOW()
+                    );
+                """)
+            )
+            await conn.execute(
+                text("""
+                    CREATE TABLE IF NOT EXISTS video_transcripts (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        gallery_media_id UUID REFERENCES gallery_media(id) ON DELETE SET NULL,
+                        session_id UUID REFERENCES advanced_people_analytics_sessions(id) ON DELETE SET NULL,
+                        camera_node_id UUID REFERENCES camera_nodes(id) ON DELETE SET NULL,
+                        video_name VARCHAR(255) NOT NULL,
+                        video_path VARCHAR(512) NOT NULL,
+                        camera_name VARCHAR(255),
+                        recorded_at TIMESTAMPTZ NOT NULL,
+                        recording_date DATE NOT NULL,
+                        duration_seconds DOUBLE PRECISION,
+                        has_audio BOOLEAN NOT NULL DEFAULT TRUE,
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                        clean_transcript TEXT,
+                        segments JSONB,
+                        language VARCHAR(50),
+                        model_used VARCHAR(100),
+                        error_message TEXT,
+                        transcribed_at TIMESTAMPTZ,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        is_delete BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        update_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                """)
+            )
+            await conn.execute(
+                text("""
+                    CREATE TABLE IF NOT EXISTS daily_audio_summaries (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        summary_date DATE NOT NULL,
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                        summary_markdown TEXT,
+                        key_topics JSONB,
+                        highlights JSONB,
+                        video_count INTEGER NOT NULL DEFAULT 0,
+                        transcribed_video_count INTEGER NOT NULL DEFAULT 0,
+                        model_used VARCHAR(100),
+                        generation_mode VARCHAR(32) NOT NULL DEFAULT 'manual',
+                        error_message TEXT,
+                        generated_at TIMESTAMPTZ,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        is_delete BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        update_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        CONSTRAINT uq_daily_audio_summaries_tenant_date UNIQUE (tenant_id, summary_date)
+                    );
+                """)
+            )
+            await conn.execute(
+                text("""
+                    CREATE TABLE IF NOT EXISTS audio_summary_settings (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL UNIQUE,
+                        auto_transcribe_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                        auto_summary_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                        timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Kolkata',
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        is_delete BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        update_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
                 """)
             )

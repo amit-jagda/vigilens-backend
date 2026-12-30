@@ -34,7 +34,7 @@ class UnifiedLLMClient:
         self.provider = (provider or settings.LLM_PROVIDER).lower()
         self.model = model or settings.LLM_MODEL
         self.base_url = base_url
-        self.timeout_seconds = settings.SQL_AGENT_TIMEOUT_SECONDS + 20.0
+        self.timeout_seconds = min(15.0, float(settings.SQL_AGENT_TIMEOUT_SECONDS or 15.0))
 
     def _map_gemini_model(self, model_name: Optional[str]) -> str:
         """Maps requested or deprecated Gemini model names to active endpoints."""
@@ -116,16 +116,13 @@ class UnifiedLLMClient:
             )
 
     async def _post_json(self, endpoint: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
-        """Performs async HTTP POST with resilient fallback to urllib."""
+        """Performs async HTTP POST using httpx (or urllib if httpx is unavailable)."""
         if HAS_HTTPX:
-            try:
-                timeout = httpx.Timeout(self.timeout_seconds, connect=5.0)
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(endpoint, json=payload, headers=headers)
-                    resp.raise_for_status()
-                    return resp.json()
-            except Exception as exc:
-                logger.debug(f"httpx POST failed ({exc}), attempting urllib fallback...")
+            timeout = httpx.Timeout(self.timeout_seconds, connect=5.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(endpoint, json=payload, headers=headers)
+                resp.raise_for_status()
+                return resp.json()
 
         # Fallback to standard library urllib executed in worker thread
         def _urllib_post():
@@ -217,7 +214,14 @@ class UnifiedLLMClient:
         # Candidate models for failover
         candidate_models = [target_model]
         if provider == "gemini":
-            for fallback_m in ["gemini-1.5-flash", "gemini-1.5-flash-8b", "gemini-1.5-pro", "gemini-2.0-flash", "gemini-flash-latest"]:
+            for fallback_m in [
+                "gemini-flash-latest",
+                "gemini-flash-lite-latest",
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-pro-latest",
+            ]:
                 if fallback_m not in candidate_models:
                     candidate_models.append(fallback_m)
 
@@ -279,10 +283,133 @@ class UnifiedLLMClient:
 
             except Exception as exc:
                 last_exc = exc
-                logger.warning(f"LLM attempt failed on {provider}/{current_m}: {exc}. Trying next candidate...")
+                err_str = str(exc)
+                # Brief single retry on transient 503 before failing over (skip retry on 429 quota)
+                if "503" in err_str and current_m == target_model:
+                    logger.warning(f"Transient error on {provider}/{current_m} ({exc}), retrying once in 1s...")
+                    await asyncio.sleep(1.0)
+                    try:
+                        data = await self._post_json(endpoint, payload, headers)
+                        if provider == "gemini" and "candidates" in data and data["candidates"]:
+                            parts = data["candidates"][0].get("content", {}).get("parts", [])
+                            if parts and "text" in parts[0]:
+                                return parts[0]["text"].strip()
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                logger.warning(f"LLM attempt failed on {provider}/{current_m}: {last_exc}. Trying next candidate...")
                 continue
 
         raise Exception(f"All LLM candidates failed for {provider}: {last_exc}")
+
+    async def chat_with_tools(
+        self,
+        system_prompt: str,
+        user_question: str,
+        tool_declarations: List[Dict[str, Any]],
+        tool_executor: Any,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        max_rounds: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Executes a multi-step Gemini Function Calling loop:
+        1. LLM understands intent & calls structured DB tools
+        2. Tools extract accurate tenant-scoped data
+        3. LLM formats a friendly, non-technical response grounded in tool results
+        """
+        provider, _, default_model, headers = self._resolve_provider_and_endpoint()
+        if provider != "gemini" or not settings.GEMINI_API_KEY:
+            raise RuntimeError("Tool calling currently requires Gemini API provider.")
+
+        target_model = self._map_gemini_model(model or default_model)
+        candidate_models = [target_model]
+        for fallback_m in [
+            "gemini-flash-lite-latest",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+        ]:
+            if fallback_m not in candidate_models:
+                candidate_models.append(fallback_m)
+
+        base_contents: List[Dict[str, Any]] = []
+        if conversation_history:
+            for m in conversation_history[-4:]:
+                c = m.get("content", "")
+                if c:
+                    role = "user" if m.get("role") == "user" else "model"
+                    base_contents.append({"role": role, "parts": [{"text": c}]})
+        base_contents.append({"role": "user", "parts": [{"text": user_question}]})
+
+        last_exc = None
+        for current_m in candidate_models:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{current_m}:generateContent?key={settings.GEMINI_API_KEY}"
+            contents = [dict(c) for c in base_contents]
+            collected_rows: List[Dict[str, Any]] = []
+            last_sql_used: Optional[str] = None
+
+            try:
+                for _ in range(max_rounds):
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": contents,
+                        "tools": [{"functionDeclarations": tool_declarations}],
+                        "generationConfig": {"temperature": temperature},
+                    }
+                    data = await self._post_json(endpoint, payload, headers)
+                    if "error" in data:
+                        raise Exception(f"Gemini API Error: {data['error'].get('message', data['error'])}")
+
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        raise Exception(f"Empty Gemini candidates: {data}")
+
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+                    text_parts = [p["text"] for p in parts if "text" in p and p["text"].strip()]
+
+                    if fn_calls:
+                        contents.append({"role": "model", "parts": parts})
+                        fn_responses = []
+                        for fc in fn_calls:
+                            fn_name = fc.get("name", "")
+                            fn_args = fc.get("args") or {}
+                            rows, sql_used = await tool_executor(fn_name, fn_args)
+                            if rows:
+                                collected_rows = rows
+                            if sql_used:
+                                last_sql_used = sql_used
+                            fn_responses.append({
+                                "functionResponse": {
+                                    "name": fn_name,
+                                    "response": {"rows": rows[:30], "count": len(rows)},
+                                }
+                            })
+                        contents.append({"role": "user", "parts": fn_responses})
+                        continue
+
+                    if text_parts:
+                        return {
+                            "answer": "\n".join(text_parts).strip(),
+                            "rows": collected_rows,
+                            "sql_used": last_sql_used,
+                            "model_used": current_m,
+                        }
+
+                if collected_rows:
+                    return {
+                        "answer": "",
+                        "rows": collected_rows,
+                        "sql_used": last_sql_used,
+                        "model_used": current_m,
+                    }
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(f"Tool-calling attempt failed on {current_m}: {exc}. Trying next candidate...")
+                continue
+
+        raise Exception(f"All Gemini tool-calling candidates failed: {last_exc}")
 
     @staticmethod
     def extract_sql_from_text(text: str) -> str:
@@ -347,7 +474,7 @@ def generate_fallback_sql(question: str, tenant_id: str) -> str:
     ]) or (
         ("employee" in q or "employees" in q or "staff" in q or "workers" in q)
         and any(w in q for w in ["list", "all", "directory", "show", "get", "everyone", "who are", "roster"])
-        and not any(w in q for w in ["where is", "details for", "dwell of", "dwell time of", "named", "specific"])
+        and not any(w in q for w in ["where is", "details for", "dwell", "named", "specific", "top", "highest", "most", "longest", "best"])
     )
 
     if is_employee_list:
@@ -416,7 +543,7 @@ LIMIT 10;"""
     # Look for name patterns: "where is Kinjal", "dwell time of Kinjal", "show details for Alex", "EMP002"
     specific_patterns = [
         r"(?:where is|find|details for|info on|about|who is|look for)\s+([a-zA-Z0-9]+)",
-        r"(?:dwell time of|dwell of|time spent by)\s+([a-zA-Z0-9]+)",
+        r"(?:journey of|path of|route of|timeline of|activity of|movement of|dwell time of|dwell of|time spent by)\s+([a-zA-Z0-9]+)",
         r"([a-zA-Z0-9]+)'s\s+(?:dwell|journey|path|location|photo|details|attendance|time)",
         r"\b(emp\d+)\b",
     ]
@@ -454,13 +581,22 @@ WHERE e.tenant_id = '{tenant_id}'
 GROUP BY e.id, e.first_name, e.last_name, e.employee_code, e.photo_path
 ORDER BY total_dwell_seconds DESC;"""
 
-    # 5. Visitor Specific (who visited, recent guests)
-    if any(k in q for k in ["visitor", "visitors", "guest", "guests", "who visited"]):
+    # 5. Visitor Specific (who visited, recent guests, top N visitors)
+    top_n_match = re.search(r"\b(?:top|first|last|best|highest|longest)\s+(\d+)\b", q)
+    if top_n_match:
+        row_limit = min(50, max(1, int(top_n_match.group(1))))
+    elif any(k in q for k in ["which employee", "which staff", "which visitor", "who stayed the longest", "most amount of dwell", "most dwell"]):
+        row_limit = 1
+    else:
+        row_limit = 25
+
+    if any(k in q for k in ["employee", "employees", "staff", "worker", "workers"]):
         return f"""SELECT 
     i.id AS person_id,
     {name_sql} AS name,
-    CASE WHEN i.is_employee THEN 'employee' ELSE 'visitor' END AS person_type,
-    COALESCE(e.photo_path, pte.entry_crop_path) AS photo_path,
+    e.employee_code,
+    'employee' AS person_type,
+    COALESCE(e.photo_path, MAX(pte.entry_crop_path)) AS photo_path,
     COUNT(DISTINCT pte.camera_name) AS camera_stops_count,
     ROUND(COALESCE(SUM(EXTRACT(EPOCH FROM (pte.ended_at - pte.started_at))), 0)) AS total_dwell_seconds,
     MIN(pte.started_at) AS first_seen,
@@ -470,17 +606,39 @@ FROM advanced_person_identities i
 LEFT JOIN employees e ON i.employee_id = e.id
 JOIN person_timeline_events pte ON pte.identity_id = i.id
 WHERE i.tenant_id = '{tenant_id}'
+  AND i.is_employee = true
   {time_filter}
-GROUP BY i.id, i.visitor_name, e.first_name, e.last_name, e.photo_path, pte.entry_crop_path, i.is_employee
+GROUP BY i.id, i.visitor_name, e.first_name, e.last_name, e.employee_code, e.photo_path, i.is_employee
 ORDER BY total_dwell_seconds DESC
-LIMIT 25;"""
+LIMIT {row_limit};"""
+
+    if any(k in q for k in ["visitor", "visitors", "guest", "guests", "who visited"]):
+        return f"""SELECT 
+    i.id AS person_id,
+    {name_sql} AS name,
+    'visitor' AS person_type,
+    COALESCE(e.photo_path, MAX(pte.entry_crop_path)) AS photo_path,
+    COUNT(DISTINCT pte.camera_name) AS camera_stops_count,
+    ROUND(COALESCE(SUM(EXTRACT(EPOCH FROM (pte.ended_at - pte.started_at))), 0)) AS total_dwell_seconds,
+    MIN(pte.started_at) AS first_seen,
+    MAX(pte.ended_at) AS last_seen,
+    ARRAY_AGG(DISTINCT pte.camera_name) FILTER (WHERE pte.camera_name IS NOT NULL) AS cameras_visited
+FROM advanced_person_identities i
+LEFT JOIN employees e ON i.employee_id = e.id
+JOIN person_timeline_events pte ON pte.identity_id = i.id
+WHERE i.tenant_id = '{tenant_id}'
+  AND i.is_employee = false
+  {time_filter}
+GROUP BY i.id, i.visitor_name, e.first_name, e.last_name, e.photo_path, i.is_employee
+ORDER BY total_dwell_seconds DESC
+LIMIT {row_limit};"""
 
     # 6. General Dwell Time / Longest Stay / General Surveillance Query
     return f"""SELECT 
     i.id AS person_id,
     {name_sql} AS name,
     CASE WHEN i.is_employee THEN 'employee' ELSE 'visitor' END AS person_type,
-    COALESCE(e.photo_path, pte.entry_crop_path) AS photo_path,
+    COALESCE(e.photo_path, MAX(pte.entry_crop_path)) AS photo_path,
     COUNT(DISTINCT pte.camera_name) AS camera_stops_count,
     ROUND(COALESCE(SUM(EXTRACT(EPOCH FROM (pte.ended_at - pte.started_at))), 0)) AS total_dwell_seconds,
     MIN(pte.started_at) AS first_seen,
@@ -491,6 +649,6 @@ LEFT JOIN employees e ON i.employee_id = e.id
 JOIN person_timeline_events pte ON pte.identity_id = i.id
 WHERE i.tenant_id = '{tenant_id}'
   {time_filter}
-GROUP BY i.id, i.visitor_name, e.first_name, e.last_name, e.photo_path, pte.entry_crop_path, i.is_employee
+GROUP BY i.id, i.visitor_name, e.first_name, e.last_name, e.photo_path, i.is_employee
 ORDER BY total_dwell_seconds DESC
-LIMIT 25;"""
+LIMIT {row_limit};"""

@@ -39,6 +39,7 @@ from application.advancedpeopleanalytics.schema import (
     HourlyDwellResponse,
     ReviewQueueCandidate,
     ReconcileIdentityRequest,
+    NamedVisitorItem,
     PhotoSearchResponse,
     FloorPlanCreate,
     FloorPlanResponse,
@@ -628,6 +629,48 @@ async def process_batch_sessions(
     )
 
 
+def _serialize_session(s) -> AdvancedPeopleAnalyticsSessionResponse:
+    import json
+    import re
+    import time
+
+    resp = AdvancedPeopleAnalyticsSessionResponse.model_validate(s)
+    if (resp.status or "").lower() != "completed":
+        ckpt_path = os.path.join("storage", "checkpoints", f"{resp.id}.json")
+        meta_path = os.path.join("storage", "checkpoints", f"{resp.id}.meta.json")
+        if os.path.exists(ckpt_path):
+            try:
+                progress = None
+                raw_frame_idx = None
+                if os.path.exists(meta_path):
+                    with open(meta_path, "r", encoding="utf-8") as mf:
+                        meta = json.load(mf)
+                    progress = meta.get("progress")
+                    raw_frame_idx = meta.get("raw_frame_idx")
+                else:
+                    # Read only the leading header bytes to avoid parsing 100MB+ track payloads
+                    with open(ckpt_path, "r", encoding="utf-8") as f:
+                        head = f.read(512)
+                    m_prog = re.search(r'"progress"\s*:\s*(\d+)', head)
+                    m_frame = re.search(r'"raw_frame_idx"\s*:\s*(\d+)', head)
+                    if m_prog:
+                        progress = int(m_prog.group(1))
+                    if m_frame:
+                        raw_frame_idx = int(m_frame.group(1))
+
+                resp.has_checkpoint = True
+                resp.checkpoint_progress = progress
+                resp.checkpoint_frame = raw_frame_idx
+                if not resp.completed_percentage and resp.checkpoint_progress:
+                    resp.completed_percentage = int(resp.checkpoint_progress)
+                if (resp.status or "").lower() == "processing" and not resp.is_actively_running:
+                    age_sec = time.time() - os.path.getmtime(ckpt_path)
+                    resp.is_actively_running = age_sec < 420
+            except Exception:
+                pass
+    return resp
+
+
 @router.get(
     "/sessions",
     response_model=StandardResponse[List[AdvancedPeopleAnalyticsSessionResponse]],
@@ -643,7 +686,7 @@ async def list_analytics_sessions(
     return StandardResponse(
         message=f"Retrieved {len(sessions)} session(s).",
         status=status.HTTP_200_OK,
-        data=[AdvancedPeopleAnalyticsSessionResponse.model_validate(s) for s in sessions]
+        data=[_serialize_session(s) for s in sessions]
     )
 
 
@@ -663,7 +706,7 @@ async def get_session_details(
     return StandardResponse(
         message="Session details retrieved successfully.",
         status=status.HTTP_200_OK,
-        data=AdvancedPeopleAnalyticsSessionResponse.model_validate(session)
+        data=_serialize_session(session)
     )
 
 
@@ -817,7 +860,30 @@ async def rerun_analytics_session(
     return StandardResponse(
         message=f"Session {session_id} rerun initiated successfully.",
         status=status.HTTP_202_ACCEPTED,
-        data=AdvancedPeopleAnalyticsSessionResponse.model_validate(session)
+        data=_serialize_session(session)
+    )
+
+
+@router.post(
+    "/sessions/{session_id}/resume",
+    response_model=StandardResponse[AdvancedPeopleAnalyticsSessionResponse],
+    status_code=status.HTTP_202_ACCEPTED
+)
+async def resume_analytics_session(
+    session_id: uuid.UUID,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Resumes an interrupted video analytics session from its last saved frame checkpoint.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    session = await service.resume_session(session_id, tenant_id, current_user.id)
+    return StandardResponse(
+        message=f"Session {session_id} resumed from checkpoint.",
+        status=status.HTTP_202_ACCEPTED,
+        data=_serialize_session(session)
     )
 
 
@@ -1108,6 +1174,28 @@ async def get_review_queue(
     items = await service.get_review_queue(tenant_id, target_date=target_date)
     return StandardResponse(
         message=f"Retrieved {len(items)} candidate(s) awaiting review.",
+        status=status.HTTP_200_OK,
+        data=items
+    )
+
+
+@router.get(
+    "/named-visitors",
+    response_model=StandardResponse[List[NamedVisitorItem]],
+    status_code=status.HTTP_200_OK
+)
+async def list_named_visitors(
+    current_user: User = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Lists only human-named visitor identities (excludes unnamed auto-generated visitor IDs).
+    """
+    tenant_id = verify_tenant(current_user)
+    service = AdvancedPeopleAnalyticsService(db)
+    items = await service.get_named_visitors(tenant_id)
+    return StandardResponse(
+        message=f"Retrieved {len(items)} named visitor(s).",
         status=status.HTTP_200_OK,
         data=items
     )

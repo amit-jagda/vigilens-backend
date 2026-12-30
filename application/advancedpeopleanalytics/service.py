@@ -501,8 +501,14 @@ class AdvancedPeopleAnalyticsService:
 
     async def get_all_sessions(self, tenant_id: uuid.UUID) -> List[AdvancedPeopleAnalyticsSession]:
         sessions = await self.repo.get_all_sessions(tenant_id)
-        from database.redis import get_redis_client
+        from database.redis import get_redis_client, init_redis
         redis_client = get_redis_client()
+        if redis_client is None:
+            try:
+                await init_redis()
+                redis_client = get_redis_client()
+            except Exception:
+                redis_client = None
         
         for s in sessions:
             if s.status == "completed":
@@ -532,11 +538,21 @@ class AdvancedPeopleAnalyticsService:
         elif session.status == "failed":
             progress = 0
         else:
-            from database.redis import get_redis_client
+            import asyncio
+            from database.redis import get_redis_client, init_redis
             redis_client = get_redis_client()
+            if redis_client is None:
+                try:
+                    await asyncio.wait_for(init_redis(), timeout=2.0)
+                    redis_client = get_redis_client()
+                except Exception:
+                    redis_client = None
             if redis_client:
                 try:
-                    val = await redis_client.get(f"advancedpeopleanalytics:progress:{session.id}")
+                    val = await asyncio.wait_for(
+                        redis_client.get(f"advancedpeopleanalytics:progress:{session.id}"),
+                        timeout=2.0,
+                    )
                     if val is not None:
                         progress = int(val)
                 except Exception:
@@ -657,6 +673,55 @@ class AdvancedPeopleAnalyticsService:
 
         new_session.completed_percentage = 0
         return new_session
+
+    async def resume_session(
+        self,
+        session_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None
+    ) -> AdvancedPeopleAnalyticsSession:
+        session = await self.repo.get_session_by_id(session_id, tenant_id)
+        if not session:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Analytics session not found or unauthorized access."
+            )
+
+        if not session.video_path or not os.path.exists(session.video_path):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Original video file for this session is missing or no longer available on disk."
+            )
+
+        ckpt_path = os.path.join("storage", "checkpoints", f"{session.id}.json")
+        if not os.path.exists(ckpt_path):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No saved checkpoint found for this session. Use Rerun to start from the beginning."
+            )
+
+        session.status = "processing"
+        await self.db.commit()
+        await self.db.refresh(session)
+
+        from application.advancedpeopleanalytics.tasks import process_advanced_people_analytics_task
+        process_advanced_people_analytics_task.delay(
+            session_id_str=str(session.id),
+            filepath=session.video_path,
+            line_start=session.line_start,
+            line_end=session.line_end,
+            similarity_threshold=session.similarity_threshold,
+            confidence_threshold=session.confidence_threshold,
+            user_id_str=str(user_id) if user_id else None,
+            track_employees=session.track_employees,
+            register_new_visitors=session.register_new_visitors,
+            track_repeat_visitors=session.track_repeat_visitors,
+            line_crossing_analysis=session.line_crossing_analysis,
+            track_occupancy=session.track_occupancy,
+            track_objects=session.track_objects,
+            generate_video=session.generate_video
+        )
+        return session
 
     async def register_or_update_visitor(
         self,
@@ -1781,6 +1846,92 @@ class AdvancedPeopleAnalyticsService:
 
         return results
 
+    async def get_named_visitors(self, tenant_id: uuid.UUID) -> List[dict]:
+        """Returns only human-named visitor identities (excludes unnamed auto-generated IDs)."""
+        stmt = (
+            select(AdvancedPersonIdentity)
+            .where(
+                AdvancedPersonIdentity.tenant_id == tenant_id,
+                AdvancedPersonIdentity.is_delete == False,
+                AdvancedPersonIdentity.is_employee == False,
+                AdvancedPersonIdentity.visitor_name.isnot(None),
+                AdvancedPersonIdentity.visitor_name != "",
+            )
+            .order_by(AdvancedPersonIdentity.update_at.desc())
+        )
+        idents = list((await self.db.execute(stmt)).scalars().all())
+        named_items: List[dict] = []
+        for ident in idents:
+            vname = (ident.visitor_name or "").strip()
+            if not vname or vname.lower().startswith("visitor ") or vname.lower().startswith("unknown"):
+                continue
+
+            crop_url = None
+            t_stmt = (
+                select(PersonTimelineEvent.entry_crop_path)
+                .where(
+                    PersonTimelineEvent.identity_id == ident.id,
+                    PersonTimelineEvent.is_delete == False,
+                    PersonTimelineEvent.entry_crop_path.isnot(None),
+                )
+                .order_by(PersonTimelineEvent.started_at.desc())
+                .limit(1)
+            )
+            crop_path = (await self.db.execute(t_stmt)).scalars().first()
+            if crop_path:
+                crop_url = "/" + crop_path.replace("\\", "/").lstrip("/")
+            named_items.append({
+                "identity_id": ident.id,
+                "name": vname,
+                "crop_url": crop_url,
+            })
+        return named_items
+
+    async def _merge_identity_into(
+        self,
+        source_id: uuid.UUID,
+        target_id: uuid.UUID,
+        target_employee_id: Optional[uuid.UUID] = None,
+        identity_source: str = "manual_review",
+    ) -> None:
+        if source_id == target_id:
+            return
+        if target_employee_id:
+            await self.db.execute(
+                update(PersonTimelineEvent)
+                .where(PersonTimelineEvent.identity_id == source_id)
+                .values(
+                    identity_id=target_id,
+                    person_type="employee",
+                    employee_id=target_employee_id,
+                    identity_source=identity_source,
+                )
+            )
+        else:
+            await self.db.execute(
+                update(PersonTimelineEvent)
+                .where(PersonTimelineEvent.identity_id == source_id)
+                .values(
+                    identity_id=target_id,
+                    identity_source=identity_source,
+                )
+            )
+        await self.db.execute(
+            update(AdvancedPersonOccurrence)
+            .where(AdvancedPersonOccurrence.identity_id == source_id)
+            .values(identity_id=target_id)
+        )
+        await self.db.execute(
+            update(AdvancedPersonEmbedding)
+            .where(AdvancedPersonEmbedding.identity_id == source_id)
+            .values(identity_id=target_id)
+        )
+        await self.db.execute(
+            update(AdvancedPersonIdentity)
+            .where(AdvancedPersonIdentity.id == source_id)
+            .values(is_delete=True)
+        )
+
     async def reconcile_identity(
         self,
         tenant_id: uuid.UUID,
@@ -1789,7 +1940,7 @@ class AdvancedPeopleAnalyticsService:
     ) -> dict:
         """
         Reconciles an unconfirmed visitor identity into an employee or named visitor,
-        with automatic cascading merge of related appearances across cameras.
+        with optional multi-card batch merge and automatic cascading merge across cameras.
         """
         ident = await self.repo.get_identity_by_id(identity_id, tenant_id)
         if not ident:
@@ -1813,11 +1964,13 @@ class AdvancedPeopleAnalyticsService:
         ref_reid = next((e.embedding for e in ref_embs if e.embedding_type == "appearance"), None)
         ref_face = next((e.embedding for e in ref_embs if e.embedding_type == "face"), None)
 
+        primary_identity_id = identity_id
         merged_identity_ids = [identity_id]
         target_name = ""
+        target_emp_id = data.target_employee_id
 
-        if data.target_employee_id:
-            emp = await emp_repo.get_employee_by_id(data.target_employee_id, tenant_id)
+        if target_emp_id:
+            emp = await emp_repo.get_employee_by_id(target_emp_id, tenant_id)
             if not emp:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
@@ -1845,11 +1998,54 @@ class AdvancedPeopleAnalyticsService:
                 )
             )
 
+        elif data.target_visitor_identity_id:
+            target_vis = await self.repo.get_identity_by_id(data.target_visitor_identity_id, tenant_id)
+            if not target_vis:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Target visitor identity not found."
+                )
+            target_name = (target_vis.visitor_name or "Named Visitor").strip()
+            primary_identity_id = target_vis.id
+            await self._merge_identity_into(
+                source_id=identity_id,
+                target_id=primary_identity_id,
+                target_employee_id=None,
+                identity_source="manual_review",
+            )
+
         elif data.or_visitor_name:
             target_name = data.or_visitor_name.strip()
             ident.visitor_name = target_name
             ident.is_employee = False
             ident.employee_id = None
+
+        # Merge any explicitly selected extra cards from the Review Queue
+        if data.extra_identity_ids:
+            for extra_id in data.extra_identity_ids:
+                if extra_id == primary_identity_id or extra_id in merged_identity_ids:
+                    continue
+                extra_ident = await self.repo.get_identity_by_id(extra_id, tenant_id)
+                if not extra_ident:
+                    continue
+                merged_identity_ids.append(extra_id)
+                if target_emp_id and ref_face is None:
+                    extra_face_stmt = select(AdvancedPersonEmbedding.embedding).where(
+                        AdvancedPersonEmbedding.identity_id == extra_id,
+                        AdvancedPersonEmbedding.embedding_type == "face",
+                        AdvancedPersonEmbedding.is_delete == False,
+                    ).limit(1)
+                    extra_face = (await self.db.execute(extra_face_stmt)).scalars().first()
+                    if extra_face:
+                        await emp_repo.add_employee_face_exemplar(target_emp_id, extra_face)
+                        from modules.employees.cache import invalidate_employee_embeddings_cache
+                        await invalidate_employee_embeddings_cache(tenant_id)
+                await self._merge_identity_into(
+                    source_id=extra_id,
+                    target_id=primary_identity_id,
+                    target_employee_id=target_emp_id,
+                    identity_source="manual_review",
+                )
 
         # Automatic Cascading Merge for related visitor identities
         if data.auto_merge_similar and (ref_reid or ref_face):
@@ -1857,6 +2053,7 @@ class AdvancedPeopleAnalyticsService:
             other_stmt = select(AdvancedPersonIdentity).where(
                 AdvancedPersonIdentity.tenant_id == tenant_id,
                 AdvancedPersonIdentity.id != identity_id,
+                AdvancedPersonIdentity.id != primary_identity_id,
                 AdvancedPersonIdentity.is_delete == False,
                 AdvancedPersonIdentity.is_employee == False
             )
@@ -1864,6 +2061,8 @@ class AdvancedPeopleAnalyticsService:
             other_idents = list(other_res.scalars().all())
 
             for o_id in other_idents:
+                if o_id.id in merged_identity_ids:
+                    continue
                 o_embs_stmt = select(AdvancedPersonEmbedding).where(
                     AdvancedPersonEmbedding.identity_id == o_id.id,
                     AdvancedPersonEmbedding.is_delete == False
@@ -1891,44 +2090,19 @@ class AdvancedPeopleAnalyticsService:
 
                 if is_match:
                     merged_identity_ids.append(o_id.id)
-                    # Rewire timeline events
-                    if data.target_employee_id:
-                        await self.db.execute(
-                            update(PersonTimelineEvent)
-                            .where(PersonTimelineEvent.identity_id == o_id.id)
-                            .values(
-                                identity_id=identity_id,
-                                person_type="employee",
-                                employee_id=data.target_employee_id,
-                                identity_source="review_cascade"
-                            )
-                        )
-                    else:
-                        await self.db.execute(
-                            update(PersonTimelineEvent)
-                            .where(PersonTimelineEvent.identity_id == o_id.id)
-                            .values(
-                                identity_id=identity_id,
-                                identity_source="review_cascade"
-                            )
-                        )
-
-                    # Rewire occurrences
-                    await self.db.execute(
-                        update(AdvancedPersonOccurrence)
-                        .where(AdvancedPersonOccurrence.identity_id == o_id.id)
-                        .values(identity_id=identity_id)
+                    await self._merge_identity_into(
+                        source_id=o_id.id,
+                        target_id=primary_identity_id,
+                        target_employee_id=target_emp_id,
+                        identity_source="review_cascade",
                     )
-
-                    # Mark duplicate identity deleted
-                    o_id.is_delete = True
 
         await self.db.commit()
 
         return {
-            "primary_identity_id": str(identity_id),
+            "primary_identity_id": str(primary_identity_id),
             "assigned_name": target_name,
-            "is_employee": ident.is_employee,
+            "is_employee": bool(target_emp_id),
             "merged_cards_count": len(merged_identity_ids),
             "merged_identity_ids": [str(i) for i in merged_identity_ids],
             "message": f"Successfully reconciled {len(merged_identity_ids)} card(s) into {target_name}."

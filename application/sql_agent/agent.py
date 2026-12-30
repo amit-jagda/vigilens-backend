@@ -11,9 +11,11 @@ except ImportError:
     AsyncSession = Any
     text = lambda s: s
 
+from datetime import datetime, timezone
 from configs.base import settings
 from application.sql_agent.schema_context import build_system_prompt
 from application.sql_agent.llm_client import OllamaClient, generate_fallback_sql
+from application.sql_agent.tools import TOOL_DECLARATIONS, execute_tool_call
 
 try:
     from application.sql_agent.executor import execute_query_safe, SQLExecutorError
@@ -90,6 +92,57 @@ class SQLAgent:
 
         # 2. Contextual Query Rewriting for Multi-Turn Dialogue
         enhanced_question = self._resolve_conversational_context(clean_question, conversation_history)
+
+        # 2.5 Primary Path: LLM Understands Intent -> Calls Structured DB Tools -> Friendly Non-Technical Response
+        if self.client.provider == "gemini" and settings.GEMINI_API_KEY:
+            import time
+            t0 = time.perf_counter()
+            now_utc = datetime.now(timezone.utc)
+            tool_system_prompt = (
+                f"You are Vigilens AI, a helpful, friendly surveillance & workplace analytics assistant.\n"
+                f"Current UTC Date: {now_utc.strftime('%Y-%m-%d')} (Current Year: {now_utc.year}).\n\n"
+                f"How to work:\n"
+                f"1. First understand what the user is asking (visitors vs employees, top N count, date, area/camera, journey, or activity dates).\n"
+                f"2. Call the appropriate database tool(s) to get the real facts. "
+                f"When the user gives a month & day without a year (e.g. '2nd September'), use {now_utc.year} (e.g. '{now_utc.year}-09-02').\n"
+                f"3. Write a clear, warm, easy-to-read response in plain English:\n"
+                f"   - Avoid technical/SQL jargon (never mention SQL, tables, UUIDs, or 'records returned').\n"
+                f"   - Format durations cleanly (e.g. '1m 15s', '22s').\n"
+                f"   - Strictly match what the user asked (if they asked for top 5 visitors, list only those 5 visitors; if they asked for Harsh's journey, summarize his camera stops, times, and total duration).\n"
+                f"   - Stay 100% grounded in the tool output — never invent names, times, or counts."
+            )
+
+            async def _run_tool(fn_name: str, fn_args: Dict[str, Any]):
+                return await execute_tool_call(db, tenant_id, fn_name, fn_args)
+
+            try:
+                tool_res = await self.client.chat_with_tools(
+                    system_prompt=tool_system_prompt,
+                    user_question=enhanced_question,
+                    tool_declarations=TOOL_DECLARATIONS,
+                    tool_executor=_run_tool,
+                    conversation_history=conversation_history,
+                    model=current_model,
+                )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                t_rows = tool_res.get("rows") or []
+                normalized_t_rows = self._normalize_rows(t_rows)
+                t_entities = self._extract_entities_from_rows(normalized_t_rows)
+                t_format = self._determine_response_format(enhanced_question, normalized_t_rows, tool_res.get("sql_used"))
+                t_answer = tool_res.get("answer") or self._local_template_synthesis(enhanced_question, normalized_t_rows, t_format)
+                return {
+                    "answer": t_answer,
+                    "response_format": t_format,
+                    "sql_query": tool_res.get("sql_used"),
+                    "raw_results": normalized_t_rows,
+                    "execution_time_ms": elapsed_ms,
+                    "entities": t_entities,
+                    "model_used": tool_res.get("model_used") or current_model,
+                    "retry_count": 0,
+                    "suggested_followups": self._generate_followups(enhanced_question, normalized_t_rows),
+                }
+            except Exception as tool_exc:
+                logger.warning(f"Tool-calling flow failed ({tool_exc}), falling back to SQL pipeline.")
 
         # 3. Fuzzy Name & Alias Resolution over Database Records (Only for single-person queries)
         fuzzy_match = await self._fuzzy_match_enrolled_person(db, enhanced_question, tenant_id)
@@ -221,7 +274,7 @@ class SQLAgent:
         list_phrases = [
             "list down", "list of", "list all", "show all", "all employees", "all staff",
             "who are the", "directory", "roster", "everyone", "every employee", "all workers",
-            "who visited", "all visitors", "count", "traffic", "hotspot", "ranking", "how many"
+            "who visited", "all visitors", "count", "traffic", "hotspot", "ranking", "how many", "top "
         ]
         return any(lp in q for lp in list_phrases)
 
@@ -487,22 +540,23 @@ List 3-4 concrete example queries they can ask right away."""
             )
 
         # Attempt synthesis via LLM
-        synthesis_prompt = f"""You are the Vigilens Security & Video Intelligence AI Assistant.
+        synthesis_prompt = f"""You are Vigilens AI — the Spatio-Temporal Surveillance & People Analytics Assistant for the Vigilens platform.
 User Question: "{question}"
 Response Layout Target: {response_format}
-Database Records ({len(rows)} rows found):
+Database Records ({len(rows)} rows returned):
 {json.dumps(rows[:25], indent=2)}
 
 Instructions:
-1. Provide a direct, professional, concise summary answering the user's question.
-2. If listing multiple employees ({response_format} == 'employee_roster'), present all {len(rows)} staff members clearly with their names, employee codes, and dwell times.
-3. If reporting on a single person ({response_format} == 'person_dossier'), highlight their total accounted dwell time ({rows[0].get('dwell_formatted')}) and camera stops.
-4. ALWAYS use the exact non-empty names provided in the records (e.g. "Visitor #a1b2c3" or "Kinjal Patel"). NEVER output empty bold text like "** **" or "**".
-5. Keep facts strictly grounded in the provided database records."""
+1. Answer the exact user question directly, concisely, and accurately in the voice of a sharp CCTV & spatial analytics assistant.
+2. Strictly respect any count or filter in the question (e.g. if the user asked for "top 5 visitors", list only those top 5 visitors with their dwell time, zone count, and cameras visited).
+3. If listing multiple employees ({response_format} == 'employee_roster'), present all {len(rows)} staff members clearly with their names, employee codes, and dwell times.
+4. If reporting on a single person ({response_format} == 'person_dossier'), highlight their total accounted dwell time ({rows[0].get('dwell_formatted')}), camera stops, and visited zones.
+5. ALWAYS use the exact non-empty names provided in the records (e.g. "Visitor #a1b2c3" or "Kinjal Patel"). NEVER output empty bold text like "** **" or "**".
+6. Keep every number, timestamp, camera name, and status strictly grounded in the provided database records — never invent or extrapolate."""
 
         try:
             synthesis_messages = [
-                {"role": "system", "content": "You are a precise, professional surveillance intelligence analyst."},
+                {"role": "system", "content": "You are Vigilens AI, a precise spatio-temporal CCTV & people analytics assistant. Ground every statement in the provided database records."},
                 {"role": "user", "content": synthesis_prompt}
             ]
             answer = await self.client.chat(messages=synthesis_messages, model=model, temperature=0.2)

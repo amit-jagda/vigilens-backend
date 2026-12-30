@@ -49,6 +49,7 @@ from modules.objectcount.model import ObjectCountMedia, ObjectCountResult
 from modules.activity.model import ActivityConfig, ActivityAlert
 
 from modules.smokingdetect.model import SmokingSession, SmokingEvent
+from application.audiosummary.model import VideoTranscript, DailyAudioSummary, AudioSummarySettings
 
 
 # Set target metadata for 'autogenerate'

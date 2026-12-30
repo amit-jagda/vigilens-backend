@@ -3,6 +3,8 @@ Database schema context and few-shot examples for the Vigilens Spatio-Temporal S
 Provides explicit domain knowledge over CCTV surveillance, people tracking, employee directory, and analytics data.
 """
 
+from datetime import datetime, timezone
+
 SYSTEM_SCHEMA_PROMPT = """You are an expert PostgreSQL data engineer and security intelligence analyst for the Vigilens CCTV video analytics platform.
 Your task is to generate precise, valid, efficient PostgreSQL queries to answer natural language questions based on accumulated surveillance, tracking, and employee data.
 
@@ -143,15 +145,18 @@ Every query MUST filter by tenant:
      DO NOT filter by any name! Query ALL employees with `LEFT JOIN` on timeline events so every registered employee is returned. Order alphabetically by name: `ORDER BY e.first_name ASC`.
    - ONLY when the user asks about a SPECIFIC person by name or code (e.g. "Kinjal", "EMP002"):
      Add the ILIKE filter: `(e.first_name ILIKE '%name%' OR e.last_name ILIKE '%name%' OR CONCAT(e.first_name, ' ', e.last_name) ILIKE '%name%' OR e.employee_code ILIKE '%name%')`.
-3. PHOTO PATH & TOTAL ACCOUNTED DWELL TIME:
-   - Always include `e.photo_path` (or `COALESCE(e.photo_path, pte.entry_crop_path) AS photo_path`) in person/employee queries.
+3. PHOTO PATH, DEDUPLICATION & TOTAL ACCOUNTED DWELL TIME:
+   - Always include `COALESCE(e.photo_path, MAX(pte.entry_crop_path)) AS photo_path` in person/employee queries. NEVER include `pte.entry_crop_path` in `GROUP BY` (it causes duplicate rows for the same person).
    - Calculate total accounted dwell time across all camera detections as `ROUND(COALESCE(SUM(EXTRACT(EPOCH FROM (pte.ended_at - pte.started_at))), 0)) AS total_dwell_seconds`.
    - Also include `ARRAY_AGG(DISTINCT pte.camera_name) FILTER (WHERE pte.camera_name IS NOT NULL) AS cameras_visited` and `COUNT(DISTINCT pte.camera_name) AS camera_stops_count`.
 4. CLEAN VISITOR NAMES (No empty '**' artifacts):
    `COALESCE(NULLIF(TRIM(i.visitor_name), ''), NULLIF(TRIM(CONCAT(COALESCE(e.first_name, ''), ' ', COALESCE(e.last_name, ''))), ''), CONCAT('Visitor #', SUBSTRING(i.id::text, 1, 6)), 'Unknown Visitor') AS name`
-5. Person classification:
-   `CASE WHEN e.id IS NOT NULL OR i.is_employee THEN 'employee' ELSE 'visitor' END AS person_type`
-6. Order and Limit: Include sensible `ORDER BY` and `LIMIT 50`.
+5. STRICT PERSON CLASSIFICATION (VISITORS VS EMPLOYEES):
+   - Use `CASE WHEN e.id IS NOT NULL OR i.is_employee THEN 'employee' ELSE 'visitor' END AS person_type`.
+   - If the user asks specifically for **visitors** or **guests** (e.g. "top 5 visitors", "who visited"), you MUST filter `AND i.is_employee = false` so enrolled employees are excluded.
+   - If the user asks specifically for **employees** or **staff**, filter `AND i.is_employee = true` (or query `employees`).
+6. EXACT ORDER AND LIMIT:
+   - Always respect explicit counts in the user's question (e.g., "top 5" -> `LIMIT 5`, "top 3" -> `LIMIT 3`, "first 10" -> `LIMIT 10`). Only default to `LIMIT 25` or `LIMIT 50` when no count is specified.
 """
 
 FEW_SHOT_EXAMPLES = [
@@ -315,10 +320,22 @@ LIMIT 25;"""
 
 
 def build_system_prompt(tenant_id: str) -> str:
-    """Formats the system prompt with current schema, tenant_id, and examples."""
+    """Formats the system prompt with current schema, tenant_id, current date, and examples."""
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    current_year = now_utc.year
+
+    date_context = (
+        f"\n### CURRENT DATE CONTEXT:\n"
+        f"- Current UTC Date: {today_str} (Current Year: {current_year})\n"
+        f"- When the user mentions a month and day without a year (e.g. '2nd September', 'Sept 2'), "
+        f"use Current Year ({current_year}) — e.g. `DATE(pte.started_at) = '{current_year}-09-02'` "
+        f"(or `EXTRACT(MONTH FROM pte.started_at) = 9 AND EXTRACT(DAY FROM pte.started_at) = 2`).\n"
+    )
+
     examples_str = ""
     for ex in FEW_SHOT_EXAMPLES:
         formatted_sql = ex["sql"].replace("{tenant_id}", str(tenant_id))
         examples_str += f"\nUser Question: {ex['question']}\nSQL Query:\n```sql\n{formatted_sql}\n```\n"
 
-    return f"{SYSTEM_SCHEMA_PROMPT.replace('{tenant_id}', str(tenant_id))}\n\n### FEW-SHOT SURVEILLANCE EXAMPLES:\n{examples_str}"
+    return f"{SYSTEM_SCHEMA_PROMPT.replace('{tenant_id}', str(tenant_id))}{date_context}\n\n### FEW-SHOT SURVEILLANCE EXAMPLES:\n{examples_str}"

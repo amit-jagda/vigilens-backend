@@ -497,6 +497,69 @@ class AdvancedPeopleAnalyticsRepository:
         await self.db.flush()
         return event
 
+    async def upsert_timeline_event(
+        self,
+        tenant_id: uuid.UUID,
+        person_type: str,
+        session_id: uuid.UUID,
+        camera_name: str,
+        event_type: str,
+        started_at: datetime.datetime,
+        ended_at: datetime.datetime,
+        identity_source: str,
+        identity_confidence: float,
+        tracker_id: int,
+        employee_id: Optional[uuid.UUID] = None,
+        identity_id: Optional[uuid.UUID] = None,
+        zone_name: Optional[str] = None,
+        entry_crop_path: Optional[str] = None,
+        exit_crop_path: Optional[str] = None,
+        associated_objects: Optional[list[str]] = None
+    ) -> PersonTimelineEvent:
+        stmt = select(PersonTimelineEvent).where(
+            PersonTimelineEvent.session_id == session_id,
+            PersonTimelineEvent.tracker_id == tracker_id,
+            PersonTimelineEvent.is_delete == False,
+        )
+        res = await self.db.execute(stmt)
+        existing = res.scalars().first()
+        if existing:
+            existing.person_type = person_type
+            existing.employee_id = employee_id
+            existing.identity_id = identity_id
+            existing.camera_name = camera_name
+            existing.zone_name = zone_name
+            existing.ended_at = ended_at
+            existing.identity_source = identity_source
+            existing.identity_confidence = identity_confidence
+            if entry_crop_path:
+                existing.entry_crop_path = entry_crop_path
+            if exit_crop_path:
+                existing.exit_crop_path = exit_crop_path
+            if associated_objects is not None:
+                existing.associated_objects = associated_objects
+            await self.db.flush()
+            return existing
+
+        return await self.create_timeline_event(
+            tenant_id=tenant_id,
+            person_type=person_type,
+            session_id=session_id,
+            camera_name=camera_name,
+            event_type=event_type,
+            started_at=started_at,
+            ended_at=ended_at,
+            identity_source=identity_source,
+            identity_confidence=identity_confidence,
+            tracker_id=tracker_id,
+            employee_id=employee_id,
+            identity_id=identity_id,
+            zone_name=zone_name,
+            entry_crop_path=entry_crop_path,
+            exit_crop_path=exit_crop_path,
+            associated_objects=associated_objects,
+        )
+
     async def get_person_timeline(
         self,
         tenant_id: uuid.UUID,
@@ -675,7 +738,8 @@ class AdvancedPeopleAnalyticsRepository:
             session.detected_objects_summary = detected_objects_summary
         if output_video_path is not None:
             session.output_video_path = output_video_path
-        session.completed_at = datetime.datetime.now(datetime.timezone.utc)
+        if status == "completed":
+            session.completed_at = datetime.datetime.now(datetime.timezone.utc)
 
         # Synchronize gallery_media status and processed output path
         if session.gallery_media_id:

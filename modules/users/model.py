@@ -12,5 +12,11 @@ class User(BaseModel):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     password: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False)  # superadmin | admin | operator | viewer
+
+    organization = relationship(
+        "Organization",
+        primaryjoin="foreign(User.tenant_id) == Organization.id",
+        back_populates="users",
+    )
     
 

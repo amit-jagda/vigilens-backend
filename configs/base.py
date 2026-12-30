@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     # Storage Configuration
     STORAGE_PROVIDER: str = "local"
     LOCAL_STORAGE_PATH: str = "storage"
+    LOCAL_FOOTAGE_DIR: str = "storage/local_footage"
     
     # AWS S3 Settings
     AWS_ACCESS_KEY_ID: str = ""
@@ -88,6 +89,11 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+
+    # Audio Transcription & Daily Summary Configuration (uses GEMINI_API_KEY)
+    AUDIO_TRANSCRIPTION_MODEL: str = "gemini-2.5-flash"
+    AUDIO_SUMMARY_MODEL: str = "gemini-2.5-flash"
+    CRON_TIMEZONE: str = "Asia/Kolkata"
     
     # Ollama Local Settings (for seamless local swap)
     OLLAMA_BASE_URL: str = "http://localhost:11434"

@@ -303,6 +303,10 @@ class AdvancedPeopleAnalyticsSessionResponse(BaseModel):
     occupancy_timeline: Optional[List[dict]] = None
     detected_objects_summary: Optional[Dict[str, int]] = None
     completed_percentage: Optional[int] = 0
+    has_checkpoint: bool = False
+    checkpoint_progress: Optional[int] = None
+    checkpoint_frame: Optional[int] = None
+    is_actively_running: bool = False
     created_at: datetime.datetime
     completed_at: Optional[datetime.datetime] = None
 
@@ -508,9 +512,17 @@ class ReviewQueueCandidate(BaseModel):
 
 class ReconcileIdentityRequest(BaseModel):
     target_employee_id: Optional[uuid.UUID] = None
+    target_visitor_identity_id: Optional[uuid.UUID] = None
     or_visitor_name: Optional[str] = None
+    extra_identity_ids: Optional[List[uuid.UUID]] = None
     auto_merge_similar: bool = True
     similarity_threshold: float = Field(0.65, ge=0.0, le=1.0)
+
+
+class NamedVisitorItem(BaseModel):
+    identity_id: uuid.UUID
+    name: str
+    crop_url: Optional[str] = None
 
 
 # ==========================================

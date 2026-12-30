@@ -109,5 +109,9 @@ async def execute_query_safe(
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         return serialized_rows, round(elapsed_ms, 2)
     except Exception as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         raise SQLExecutorError(f"Database execution error: {str(exc)}") from exc

@@ -3,6 +3,7 @@ import json
 import uuid
 import cv2
 import logging
+from typing import Optional
 from datetime import datetime, timezone, timedelta
 import numpy as np
 from sqlalchemy import select, delete
@@ -69,6 +70,110 @@ os.makedirs(ADVANCED_OUTPUTS_DIR, exist_ok=True)
 
 VISITOR_CROPS_DIR = os.path.join("storage", "visitor_crops")
 os.makedirs(VISITOR_CROPS_DIR, exist_ok=True)
+
+CHECKPOINTS_DIR = os.path.join("storage", "checkpoints")
+os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
+
+
+def _checkpoint_path(session_id) -> str:
+    return os.path.join(CHECKPOINTS_DIR, f"{session_id}.json")
+
+
+def _serialize_value(val):
+    if isinstance(val, uuid.UUID):
+        return {"__uuid__": str(val)}
+    if isinstance(val, np.ndarray):
+        return {"__ndarray__": val.tolist()}
+    if isinstance(val, set):
+        return {"__set__": [_serialize_value(x) for x in val]}
+    if isinstance(val, dict):
+        return {str(k): _serialize_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_serialize_value(x) for x in val]
+    if hasattr(val, "__iter__") and type(val).__name__ == "deque":
+        return {"__deque__": [_serialize_value(x) for x in val]}
+    if isinstance(val, (np.floating, np.integer)):
+        return val.item()
+    return val
+
+
+def _deserialize_value(val):
+    from collections import deque
+    if isinstance(val, dict):
+        if "__uuid__" in val:
+            return uuid.UUID(val["__uuid__"])
+        if "__ndarray__" in val:
+            return np.array(val["__ndarray__"], dtype=np.float32)
+        if "__set__" in val:
+            return {_deserialize_value(x) for x in val["__set__"]}
+        if "__deque__" in val:
+            return deque((_deserialize_value(x) for x in val["__deque__"]), maxlen=15)
+        return {k: _deserialize_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_deserialize_value(x) for x in val]
+    return val
+
+
+def _checkpoint_meta_path(session_id) -> str:
+    return os.path.join(CHECKPOINTS_DIR, f"{session_id}.meta.json")
+
+
+def _save_checkpoint(session_id, state: dict) -> None:
+    path = _checkpoint_path(session_id)
+    tmp_path = f"{path}.tmp"
+    meta_path = _checkpoint_meta_path(session_id)
+    meta_tmp_path = f"{meta_path}.tmp"
+    try:
+        # Guard: never overwrite a higher-progress checkpoint with an earlier frame
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as existing_mf:
+                    existing_meta = json.load(existing_mf)
+                existing_frame = int(existing_meta.get("raw_frame_idx") or 0)
+                new_frame = int(state.get("raw_frame_idx") or 0)
+                if existing_frame > new_frame:
+                    logger.warning(
+                        f"Skipping checkpoint write for session {session_id}: existing frame {existing_frame} > new frame {new_frame}"
+                    )
+                    return
+            except Exception:
+                pass
+
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(_serialize_value(state), f)
+        os.replace(tmp_path, path)
+        with open(meta_tmp_path, "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "progress": state.get("progress"),
+                    "raw_frame_idx": state.get("raw_frame_idx"),
+                },
+                mf,
+            )
+        os.replace(meta_tmp_path, meta_path)
+    except Exception as exc:
+        logger.warning(f"Failed to save checkpoint for session {session_id}: {exc}")
+
+
+def _load_checkpoint(session_id) -> dict | None:
+    path = _checkpoint_path(session_id)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return _deserialize_value(json.load(f))
+    except Exception as exc:
+        logger.warning(f"Failed to load checkpoint for session {session_id}: {exc}")
+        return None
+
+
+def _delete_checkpoint(session_id) -> None:
+    for path in (_checkpoint_path(session_id), _checkpoint_meta_path(session_id)):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
 
 def get_model_scale_label(model_name: str) -> str:
@@ -351,6 +456,28 @@ async def _process_video_job(
     raw_frame_idx = start_frame
     processed_frame_idx = 0
 
+    # Resume from checkpoint if this session was interrupted mid-run
+    ckpt = _load_checkpoint(session.id)
+    if ckpt and start_frame < int(ckpt.get("raw_frame_idx", 0)) < end_frame:
+        raw_frame_idx = int(ckpt["raw_frame_idx"])
+        processed_frame_idx = int(ckpt.get("processed_frame_idx", 0))
+        peak_occupancy_so_far = int(ckpt.get("peak_occupancy_so_far", 0))
+        occupancy_history = ckpt.get("occupancy_history") or []
+        session_match_logs = ckpt.get("session_match_logs") or []
+        for k, v in (ckpt.get("session_detected_objects") or {}).items():
+            session_detected_objects[k] = int(v)
+        restored_tracks = ckpt.get("active_tracks") or {}
+        active_tracks = {int(k): v for k, v in restored_tracks.items()}
+        if line_counter and "line_counter" in ckpt:
+            lc = ckpt["line_counter"]
+            line_counter.in_count = int(lc.get("in_count", 0))
+            line_counter.out_count = int(lc.get("out_count", 0))
+            if hasattr(line_counter, "crossed_ids") and lc.get("crossed_ids") is not None:
+                line_counter.crossed_ids = set(lc["crossed_ids"])
+        cap.set(cv2.CAP_PROP_POS_FRAMES, raw_frame_idx)
+        resume_pct = max(1, min(99, int(((raw_frame_idx - start_frame) / total_subclip_frames) * 100)))
+        logger.info(f"🔄 [Session {session.id}] RESUMING FROM CHECKPOINT at frame {raw_frame_idx}/{end_frame} ({resume_pct}%)")
+
     # High-contrast Terminal ANSI Color Codes
     CLR_RST = "\033[0m"
     CLR_YG = "\033[1;38;5;154m"      # Vibrant Yellow-Green (Bold)
@@ -359,6 +486,159 @@ async def _process_video_job(
     CLR_CYAN = "\033[1;36m"          # Bold Cyan
     CLR_DIM = "\033[38;5;245m"       # Muted / Dim Gray
 
+    _cached_cam_zone: list[Optional[str]] = []
+
+    async def _resolve_cam_zone() -> tuple[str, Optional[str]]:
+        if _cached_cam_zone:
+            return _cached_cam_zone[0] or session.video_name, _cached_cam_zone[1]
+
+        cam_name = session.video_name
+        z_name = None
+        if not session.camera_node_id:
+            clean_vname = os.path.splitext(session.video_name)[0].lower().replace("-t", "").replace("_", " ").strip()
+            try:
+                all_cams = await repo.get_camera_nodes(session.tenant_id)
+                best_cam = None
+                clean_normalized = clean_vname.replace(" ", "").replace("-", "")
+                for cam in all_cams:
+                    cam_normalized = cam.name.lower().replace(" ", "").replace("-", "")
+                    if cam_normalized in clean_normalized or clean_normalized in cam_normalized:
+                        if cam.location_label:
+                            best_cam = cam
+                            break
+                        elif best_cam is None:
+                            best_cam = cam
+                if best_cam:
+                    session.camera_node_id = best_cam.id
+                    await db.commit()
+            except Exception:
+                pass
+
+        if session.camera_node_id:
+            c_node = await repo.get_camera_node_by_id(session.camera_node_id, session.tenant_id)
+            if c_node:
+                cam_name = c_node.name
+                z_name = c_node.location_label or c_node.name
+        else:
+            base_name = os.path.splitext(session.video_name)[0]
+            cam_name = base_name.replace("-t", "").replace("_", " ").title()
+            z_name = f"{cam_name} Area"
+
+        _cached_cam_zone.extend([cam_name, z_name])
+        return cam_name, z_name
+
+    async def _flush_session_to_db(is_final: bool = False) -> None:
+        from sqlalchemy import select as sa_select
+        from application.advancedpeopleanalytics.model import AdvancedPersonIdentity
+        from modules.employees.model import Employee
+        from modules.employees.repository import EmployeeRepository
+
+        cam_name, z_name = await _resolve_cam_zone()
+        emp_repo = EmployeeRepository(db) if is_final else None
+
+        valid_identity_ids = set(
+            (await db.execute(
+                sa_select(AdvancedPersonIdentity.id).where(AdvancedPersonIdentity.tenant_id == session.tenant_id)
+            )).scalars().all()
+        )
+        valid_employee_ids = set(
+            (await db.execute(
+                sa_select(Employee.id).where(Employee.tenant_id == session.tenant_id)
+            )).scalars().all()
+        )
+
+        for tracker_id, info in active_tracks.items():
+            if info.get("last_crop") is not None and info["last_crop"].size > 0:
+                try:
+                    exit_fname = f"exit_{session.id}_{tracker_id}.jpg"
+                    exit_fpath = os.path.join(VISITOR_CROPS_DIR, exit_fname)
+                    cv2.imwrite(exit_fpath, info["last_crop"])
+                    info["exit_crop_path"] = exit_fpath
+                except Exception:
+                    pass
+                info["last_crop"] = None
+
+            started_at = to_real_time(info["first_seen"])
+            ended_at = to_real_time(info["last_seen"])
+            track_zone = ", ".join(info.get("current_zones", [])) if info.get("current_zones") else z_name
+            safe_identity_id = info["identity_id"] if info.get("identity_id") in valid_identity_ids else None
+            safe_employee_id = info["employee_id"] if info.get("employee_id") in valid_employee_ids else None
+
+            await repo.upsert_timeline_event(
+                tenant_id=session.tenant_id,
+                person_type=info["person_type"],
+                session_id=session.id,
+                camera_name=cam_name,
+                zone_name=track_zone,
+                event_type="presence",
+                started_at=started_at,
+                ended_at=ended_at,
+                identity_source=info["identity_source"],
+                identity_confidence=info["identity_confidence"],
+                tracker_id=tracker_id,
+                employee_id=safe_employee_id,
+                identity_id=safe_identity_id,
+                entry_crop_path=info.get("entry_crop_path"),
+                exit_crop_path=info.get("exit_crop_path"),
+                associated_objects=list(info["associated_objects"]) if info.get("associated_objects") else None
+            )
+
+            if is_final and emp_repo and info["person_type"] == "employee" and safe_employee_id:
+                try:
+                    await repo.create_employee_attendance(
+                        session_id=session.id,
+                        employee_id=safe_employee_id,
+                        first_seen=info["first_seen"],
+                        last_seen=info["last_seen"],
+                        occurrence_count=1
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to create advanced employee attendance record: {e}")
+
+                try:
+                    await emp_repo.log_employee_attendance(
+                        tenant_id=session.tenant_id,
+                        employee_id=safe_employee_id,
+                        session_id=None,
+                        first_seen_sec=info["first_seen"],
+                        last_seen_sec=info["last_seen"],
+                        occurrence_increment=1,
+                        entry_time=started_at,
+                        exit_time=ended_at
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to log employee attendance: {e}")
+
+        avg_occ = float(np.mean([item["occupancy"] for item in occupancy_history])) if occupancy_history else 0.0
+        total_person_count = len(active_tracks)
+        emp_count = sum(1 for info in active_tracks.values() if info["person_type"] == "employee")
+        vis_count = sum(1 for info in active_tracks.values() if info["person_type"] == "visitor")
+        new_vis_count = sum(1 for info in active_tracks.values() if info["person_type"] == "visitor" and info["identity_source"] != "reid")
+        unique_ids = set(info["employee_id"] or info["identity_id"] for info in active_tracks.values() if info["employee_id"] or info["identity_id"])
+        unique_person_count = len(unique_ids) if unique_ids else total_person_count
+
+        in_count = line_counter.in_count if line_counter else 0
+        out_count = line_counter.out_count if line_counter else 0
+
+        await repo.update_session_results(
+            session_id=session.id,
+            unique_person_count=unique_person_count,
+            total_person_count=total_person_count,
+            first_time_visitor_count=new_vis_count,
+            peak_occupancy=peak_occupancy_so_far if track_occupancy else None,
+            average_occupancy=avg_occ if track_occupancy else None,
+            entry_count=in_count if line_crossing_analysis else None,
+            exit_count=out_count if line_crossing_analysis else None,
+            employee_count=emp_count,
+            visitor_count=vis_count,
+            occupancy_timeline=occupancy_history if track_occupancy else None,
+            detected_objects_summary=dict(session_detected_objects) if track_objects_flag else None,
+            output_video_path=output_path if (is_final and generate_video) else None,
+            status="completed" if is_final else "processing",
+        )
+        await db.commit()
+
+    consecutive_read_failures = 0
     while cap.isOpened():
         if raw_frame_idx >= end_frame:
             logger.info(f"⏹️ [Session {session.id}] Reached end of sub-clip range at frame {raw_frame_idx}/{end_frame}. Completing video job.")
@@ -367,6 +647,14 @@ async def _process_video_job(
         # Clean & fast packet grabbing
         grabbed = cap.grab()
         if not grabbed:
+            consecutive_read_failures += 1
+            if raw_frame_idx < end_frame - 30 and consecutive_read_failures <= 30:
+                raw_frame_idx += 1
+                if consecutive_read_failures % 5 == 0:
+                    logger.warning(f"⚠️ [Session {session.id}] Frame grab failed at {raw_frame_idx}/{end_frame} (attempt {consecutive_read_failures}/30); seeking past bad packet.")
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, raw_frame_idx)
+                continue
+            logger.warning(f"⏹️ [Session {session.id}] Stopping video read at frame {raw_frame_idx}/{end_frame} after {consecutive_read_failures} consecutive grab failures.")
             break
         raw_frame_idx += 1
 
@@ -376,7 +664,15 @@ async def _process_video_job(
 
         ret, frame = cap.retrieve()
         if not ret or frame is None:
+            consecutive_read_failures += 1
+            if raw_frame_idx < end_frame - 30 and consecutive_read_failures <= 30:
+                if consecutive_read_failures % 5 == 0:
+                    logger.warning(f"⚠️ [Session {session.id}] Frame decode failed at {raw_frame_idx}/{end_frame} (attempt {consecutive_read_failures}/30); skipping corrupt frame.")
+                continue
+            logger.warning(f"⏹️ [Session {session.id}] Stopping video decode at frame {raw_frame_idx}/{end_frame} after {consecutive_read_failures} consecutive decode failures.")
             break
+
+        consecutive_read_failures = 0
 
         processed_frame_idx += 1
 
@@ -402,6 +698,7 @@ async def _process_video_job(
                                 os.remove(output_path)
                             except Exception:
                                 pass
+                        _delete_checkpoint(session.id)
                         return
             except Exception:
                 pass
@@ -413,6 +710,7 @@ async def _process_video_job(
             r_client = get_redis_client()
             if r_client:
                 await r_client.setex(f"advancedpeopleanalytics:progress:{session.id}", 3600, str(progress))
+                await r_client.setex(f"advancedpeopleanalytics:heartbeat:{session.id}", 30, "1")
         except Exception:
             pass
 
@@ -494,8 +792,8 @@ async def _process_video_job(
                         bbox_area = max(bbox_height * (x2 - x1), 1)
                         mask_coverage = float(np.sum(bbox_mask) / bbox_area)
 
+                body_crop = extract_masked_crop(frame, person_mask, x1, y1, x2, y2, background="black")
                 if tracker_id not in active_tracks:
-                    body_crop = extract_masked_crop(frame, person_mask, x1, y1, x2, y2, background="black")
                     entry_fpath = None
                     if body_crop is not None and body_crop.size > 0:
                         try:
@@ -994,108 +1292,37 @@ async def _process_video_job(
                 out_frame = cv2.resize(frame, (vid_w, vid_h)) if scale_factor < 1.0 else frame
                 output_writer.write(out_frame)
 
+        # Flush progress incrementally to PostgreSQL + save lightweight checkpoint every 250 processed frames
+        if processed_frame_idx % 250 == 0:
+            try:
+                await _flush_session_to_db(is_final=False)
+            except Exception as flush_exc:
+                logger.warning(f"Incremental DB flush warning for session {session.id}: {flush_exc}")
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+            ckpt_state = {
+                "raw_frame_idx": raw_frame_idx,
+                "processed_frame_idx": processed_frame_idx,
+                "progress": progress,
+                "peak_occupancy_so_far": peak_occupancy_so_far,
+                "occupancy_history": occupancy_history,
+                "session_detected_objects": dict(session_detected_objects),
+                "active_tracks": active_tracks,
+                "session_match_logs": session_match_logs,
+            }
+            if line_counter:
+                ckpt_state["line_counter"] = {
+                    "in_count": line_counter.in_count,
+                    "out_count": line_counter.out_count,
+                    "crossed_ids": list(getattr(line_counter, "crossed_ids", set())),
+                }
+            _save_checkpoint(session.id, ckpt_state)
+
     cap.release()
     if output_writer is not None:
         output_writer.release()
-
-    # Create PersonTimelineEvent records and Employee Attendance logs at track completion
-    from modules.employees.repository import EmployeeRepository
-    emp_repo = EmployeeRepository(db)
-
-    camera_name = session.video_name
-    zone_name = None
-
-    if not session.camera_node_id:
-        clean_vname = os.path.splitext(session.video_name)[0].lower().replace("-t", "").replace("_", " ").strip()
-        try:
-            all_cams = await repo.get_camera_nodes(session.tenant_id)
-            best_cam = None
-            clean_normalized = clean_vname.replace(" ", "").replace("-", "")
-            for cam in all_cams:
-                cam_normalized = cam.name.lower().replace(" ", "").replace("-", "")
-                if cam_normalized in clean_normalized or clean_normalized in cam_normalized:
-                    if cam.location_label:
-                        best_cam = cam
-                        break
-                    elif best_cam is None:
-                        best_cam = cam
-            if best_cam:
-                session.camera_node_id = best_cam.id
-                await db.commit()
-        except Exception:
-            pass
-
-    if session.camera_node_id:
-        c_node = await repo.get_camera_node_by_id(session.camera_node_id, session.tenant_id)
-        if c_node:
-            camera_name = c_node.name
-            zone_name = c_node.location_label or c_node.name
-    else:
-        base_name = os.path.splitext(session.video_name)[0]
-        camera_name = base_name.replace("-t", "").replace("_", " ").title()
-        zone_name = f"{camera_name} Area"
-
-    for tracker_id, info in active_tracks.items():
-        if info.get("last_crop") is not None and info["last_crop"].size > 0:
-            try:
-                exit_fname = f"exit_{session.id}_{tracker_id}.jpg"
-                exit_fpath = os.path.join(VISITOR_CROPS_DIR, exit_fname)
-                cv2.imwrite(exit_fpath, info["last_crop"])
-                info["exit_crop_path"] = exit_fpath
-            except Exception:
-                pass
-            info["last_crop"] = None
-
-        started_at = to_real_time(info["first_seen"])
-        ended_at = to_real_time(info["last_seen"])
-        
-        track_zone = ", ".join(info.get("current_zones", [])) if info.get("current_zones") else zone_name
-
-        await repo.create_timeline_event(
-            tenant_id=session.tenant_id,
-            person_type=info["person_type"],
-            session_id=session.id,
-            camera_name=camera_name,
-            zone_name=track_zone,
-            event_type="presence",
-            started_at=started_at,
-            ended_at=ended_at,
-            identity_source=info["identity_source"],
-            identity_confidence=info["identity_confidence"],
-            tracker_id=tracker_id,
-            employee_id=info["employee_id"],
-            identity_id=info["identity_id"],
-            entry_crop_path=info.get("entry_crop_path"),
-            exit_crop_path=info.get("exit_crop_path"),
-            associated_objects=list(info["associated_objects"]) if info.get("associated_objects") else None
-        )
-
-        # Log employee attendance when matched in video analysis
-        if info["person_type"] == "employee" and info["employee_id"]:
-            try:
-                await repo.create_employee_attendance(
-                    session_id=session.id,
-                    employee_id=info["employee_id"],
-                    first_seen=info["first_seen"],
-                    last_seen=info["last_seen"],
-                    occurrence_count=1
-                )
-            except Exception as e:
-                logger.warning(f"Failed to create advanced employee attendance record: {e}")
-
-            try:
-                await emp_repo.log_employee_attendance(
-                    tenant_id=session.tenant_id,
-                    employee_id=info["employee_id"],
-                    session_id=None,
-                    first_seen_sec=info["first_seen"],
-                    last_seen_sec=info["last_seen"],
-                    occurrence_increment=1,
-                    entry_time=started_at,
-                    exit_time=ended_at
-                )
-            except Exception as e:
-                logger.warning(f"Failed to log employee attendance: {e}")
 
     # Transcode and upload output video if video generation was requested
     if generate_video and output_path and os.path.exists(output_path):
@@ -1117,33 +1344,8 @@ async def _process_video_job(
     except Exception as e:
         logger.warning(f"Failed to dump identity match log for session {session.id}: {e}")
 
-    avg_occ = float(np.mean([item["occupancy"] for item in occupancy_history])) if occupancy_history else 0.0
-    total_person_count = len(active_tracks)
-    emp_count = sum(1 for info in active_tracks.values() if info["person_type"] == "employee")
-    vis_count = sum(1 for info in active_tracks.values() if info["person_type"] == "visitor")
-    new_vis_count = sum(1 for info in active_tracks.values() if info["person_type"] == "visitor" and info["identity_source"] != "reid")
-    unique_ids = set(info["employee_id"] or info["identity_id"] for info in active_tracks.values() if info["employee_id"] or info["identity_id"])
-    unique_person_count = len(unique_ids) if unique_ids else total_person_count
-
-    in_count = line_counter.in_count if line_counter else 0
-    out_count = line_counter.out_count if line_counter else 0
-
-    await repo.update_session_results(
-        session_id=session.id,
-        unique_person_count=unique_person_count,
-        total_person_count=total_person_count,
-        first_time_visitor_count=new_vis_count,
-        peak_occupancy=peak_occupancy_so_far if track_occupancy else None,
-        average_occupancy=avg_occ if track_occupancy else None,
-        entry_count=in_count if line_crossing_analysis else None,
-        exit_count=out_count if line_crossing_analysis else None,
-        employee_count=emp_count,
-        visitor_count=vis_count,
-        occupancy_timeline=occupancy_history if track_occupancy else None,
-        detected_objects_summary=dict(session_detected_objects) if track_objects_flag else None,
-        output_video_path=output_path if generate_video else None
-    )
-    await db.commit()
+    await _flush_session_to_db(is_final=True)
+    _delete_checkpoint(session.id)
 
 
 # ==========================================

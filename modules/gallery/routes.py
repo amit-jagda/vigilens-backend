@@ -66,6 +66,36 @@ async def upload_gallery_media(
         data=media_data
     )
 
+
+@router.post(
+    "/local-folder/sync",
+    response_model=StandardResponse[List[GalleryMediaResponse]],
+    status_code=status.HTTP_200_OK
+)
+async def sync_local_footage_folder(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Scans the mounted local footage folder recursively for videos and links them
+    directly into GalleryMedia without copying files.
+    """
+    tenant_id = verify_tenant(current_user)
+    service = GalleryService(db)
+    added, total_found = await service.sync_local_footage_folder(tenant_id)
+
+    if added > 0:
+        for suffix in ["", ":all", ":photo", ":video"]:
+            await delete_cached(f"gallery_media_list:{tenant_id}{suffix}")
+
+    media_list = await service.get_all_media_sources(tenant_id, "video")
+    media_data = [GalleryMediaResponse.model_validate(m) for m in media_list]
+    return StandardResponse(
+        message=f"Synced local footage folder: {added} new video(s) linked ({total_found} found in folder).",
+        status=status.HTTP_200_OK,
+        data=media_data
+    )
+
 @router.get(
     "/media",
     response_model=StandardResponse[List[GalleryMediaResponse]],

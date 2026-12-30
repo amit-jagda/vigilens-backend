@@ -14,4 +14,9 @@ class Organization(BaseModel):
     plan: Mapped[str] = mapped_column(String(20), server_default="free", default="free", nullable=False)
     plan_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     
-    users = relationship("User", back_populates="organization", cascade="all, delete-orphan")
+    users = relationship(
+        "User",
+        primaryjoin="Organization.id == foreign(User.tenant_id)",
+        back_populates="organization",
+        cascade="all, delete-orphan",
+    )
